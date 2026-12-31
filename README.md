@@ -1,6 +1,23 @@
-[![Undefined Client](https://github.com/studioberry-hub/client/blob/main/.github/uclientBannerGH2.png?raw=true)](https://uprojects.site/client)
+<p align="center">
+  <a href="https://uprojects.site/client">
+    <img src=".github/banner.png" alt="Undefined Client" width="100%">
+  </a>
+</p>
 
-![Undefined Client](https://github.com/studioberry-hub/client/blob/main/.github/uclientBannerWindow.png?raw=true)
+<table>
+  <tr>
+    <td width="50%">
+      <a href="https://uprojects.site/client/api/download/direct">
+        <img src=".github/download-link.png" alt="Download Latest Release" width="100%">
+      </a>
+    </td>
+    <td width="50%">
+      <a href="https://github.com/studioberry-hub/client-rust">
+        <img src=".github/github-link-client-rust.png" alt="Find Rust? Open GitHub Repository" width="100%">
+      </a>
+    </td>
+  </tr>
+</table>
 
 [![Лицензия](https://img.shields.io/badge/license-GPL--3.0--only-brightgreen)](LICENSE)
 [![Electron](https://img.shields.io/badge/Electron-43-blue)](package.json)
