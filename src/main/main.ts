@@ -1,13 +1,16 @@
-import { app, BrowserWindow, ipcMain, shell, dialog, protocol, net, session, WebContentsView } from 'electron';
+import './pipeGuard';
+import { app, BrowserWindow, ipcMain, shell, dialog, protocol, net, session, WebContentsView, type BrowserWindowConstructorOptions } from 'electron';
 import { spawn } from 'child_process';
 import * as tcp from 'net';
+import * as dgram from 'dgram';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { initLauncher, addProgressSink } from './launcher';
-import { API_EDGE_EU, setApiBase, getApiBase, installApiTransport, releaseLatestUrl } from '../shared/apiBase';
-import { adoptEdge, isEdgePinned, onEdgeChange, selectEdge, startEdgeWatch } from './edge-route';
+import { API_EDGE_EU, setApiBase, getApiBase, installApiTransport, setNetworkRecovery, releaseLatestUrl } from '../shared/apiBase';
+import { adoptEdge, applyConnectionRoute, isEdgePinned, onEdgeChange, readConnectionRoute, selectEdge, startEdgeWatch } from './edge-route';
+import { applyCountryEdge, setRussiaPin } from './edgeCountry';
 import { registerMessengerIpc, getMessengerSessionToken } from './messenger-api';
 import { registerGameRelayIpc, setMessengerTokenProvider, stopGameRelayOnQuit } from './game-relay';
 import { registerHostedServersIpc, stopHostedServersOnQuit } from './hostedServers';
@@ -24,6 +27,11 @@ import { registerInstanceExportIpc } from './exportInstance';
 import { listAiToolSchemas, registerAiToolIpc } from './ai-tools';
 import { chatWithProvider, listProviderModels, publicAiProvider, readAiProvider, writeAiProvider } from './ai-provider';
 import { registerSpeechIpc } from './speech-model';
+import { probeHosts, regionRtt } from './netProbe';
+import { registerScreenShareIpc } from './screenShare';
+import { registerSocialIpc } from './socialBackend';
+import { registerProfileLinkIpc } from './profileLinks';
+import { noteClientFocus, startClientPresence } from './clientPresence';
 
 // ===== GPU / DirectX (ANGLE) до app.ready =====
 // На Windows Chromium рисует WebGL через ANGLE→D3D11 — стабильный путь для
@@ -31,12 +39,20 @@ import { registerSpeechIpc } from './speech-model';
 if (process.platform === 'win32') {
   app.commandLine.appendSwitch('use-angle', 'd3d11');
   app.commandLine.appendSwitch('ignore-gpu-blocklist');
+  // QUIC — тот же BoringSSL. Иначе рукопожатие обрывается мимо перехватчика HTTPS.
+  app.commandLine.appendSwitch('disable-quic');
 } else if (process.platform === 'linux') {
   // На Linux нельзя применять 'use-angle=d3d11' (из-за него были артефакты).
   // Оставляем дефолтный рендерер Electron, но отключаем блокировку проблемных GPU
   // (иначе WebGL может вообще отключиться на некоторых драйверах).
   app.commandLine.appendSwitch('ignore-gpu-blocklist');
 }
+
+// До app.ready: сохранённый маршрут попадает в окружение до выбора края.
+// Имя хоста не привязываем к сырому IP — это ломало fetch при живом DNS.
+applyCountryEdge();
+// Кривая X25519 выставляется в pipeGuard до этого файла. Повторно сюда не пишем:
+// import-обёртка tls только с геттером роняла процесс на старте.
 
 // ===== Ленивая загрузка модуля просмотра мира =====
 // worldViewer тянет prismarine-nbt (~100 мс на require), а нужен только при
@@ -133,6 +149,18 @@ addProgressSink((data) => {
   }
 });
 
+// На macOS оставляем системные кнопки слева, на остальных платформах своя шапка.
+function windowChromeOptions(): Pick<BrowserWindowConstructorOptions, 'frame' | 'titleBarStyle' | 'trafficLightPosition'> {
+  if (process.platform === 'darwin') {
+    return {
+      frame: true,
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 14, y: 13 },
+    };
+  }
+  return { frame: false };
+}
+
 function createConsoleWindow(): void {
   if (consoleWindow && !consoleWindow.isDestroyed()) {
     consoleWindow.focus();
@@ -147,7 +175,7 @@ function createConsoleWindow(): void {
     height: 620,
     minWidth: 560,
     minHeight: 400,
-    frame: false,
+    ...windowChromeOptions(),
     transparent: false,
     backgroundColor: '#2A2A2A',
     show: false,
@@ -387,7 +415,11 @@ function grantGamepadHid(): void {
   const ses = session.defaultSession;
   // Без обработчика Electron отклоняет запросы. Микрофон агента разрешаем, остальное как раньше.
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(permission === 'media');
+    callback(permission === 'media' || permission === 'display-capture');
+  });
+  ses.setPermissionCheckHandler((_wc, permission) => {
+    const name = String(permission);
+    return name === 'media' || name === 'display-capture';
   });
   ses.setDevicePermissionHandler((details) => {
     if (details.deviceType !== 'hid') return false;
@@ -408,7 +440,7 @@ function createWindow(): void {
     height: 800,
     minWidth: 1100,
     minHeight: 800,
-    frame: false,
+    ...windowChromeOptions(),
     transparent: false,
     backgroundColor: '#2A2A2A',
     show: false,
@@ -433,8 +465,13 @@ function createWindow(): void {
     return { action: 'deny' };
   });
 
+  mainWindow.on('focus', () => {
+    noteClientFocus();
+  });
+
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
+    noteClientFocus();
     if (process.argv.includes('--dev')) {
       mainWindow?.webContents.openDevTools({ mode: 'detach' });
     }
@@ -562,6 +599,20 @@ function wallpaperDir(): string {
   return path.join(app.getPath('userData'), 'wallpapers');
 }
 
+/** Если в хранилище осталось старое имя, а файл уже заменён, отдаём последний свой фон. */
+function newestWallpaperFile(root: string): string | null {
+  if (!fs.existsSync(root)) return null;
+  let best: { file: string; mtime: number } | null = null;
+  for (const entry of fs.readdirSync(root)) {
+    if (!/^custom(?:-\d+)?\.[a-z0-9]+$/i.test(entry)) continue;
+    const file = path.resolve(root, entry);
+    if (path.dirname(file) !== root || !fs.statSync(file).isFile()) continue;
+    const mtime = fs.statSync(file).mtimeMs;
+    if (!best || mtime > best.mtime) best = { file, mtime };
+  }
+  return best?.file || null;
+}
+
 function registerWallpaperProtocol(): void {
   protocol.handle('wall', (request) => {
     try {
@@ -569,15 +620,45 @@ function registerWallpaperProtocol(): void {
       // custom.mp4 — старые выборы, custom-<время>.mp4 — каждый новый файл со своим именем.
       if (!/^custom(?:-\d+)?\.[a-z0-9]+$/i.test(name)) return new Response('forbidden', { status: 403 });
       const root = path.resolve(wallpaperDir());
-      const file = path.resolve(root, name);
+      let file = path.resolve(root, name);
       if (path.dirname(file) !== root || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-        return new Response('missing', { status: 404 });
+        const fallback = newestWallpaperFile(root);
+        if (!fallback) return new Response('missing', { status: 404 });
+        file = fallback;
       }
       return net.fetch(pathToFileURL(file).toString(), { method: request.method, headers: request.headers });
     } catch {
       return new Response('bad', { status: 400 });
     }
   });
+}
+
+// HTTPS окна идёт сюда, а не в BoringSSL. Тело не буферизуем: через этот же
+// путь качаются сборки и картинки каталога.
+function browserHttps(request: Request): Promise<Response> {
+  const headers = new Headers(request.headers);
+  for (const name of ['connection', 'proxy-connection', 'keep-alive', 'transfer-encoding', 'te', 'upgrade', 'host', 'content-length']) {
+    headers.delete(name);
+  }
+  const method = request.method || 'GET';
+  const init: RequestInit & { duplex?: 'half' } = { method, headers, redirect: 'follow' };
+  if (method !== 'GET' && method !== 'HEAD' && request.body) {
+    init.body = request.body;
+    init.duplex = 'half';
+  }
+  const nodeFetch = (globalThis as { __ucNodeFetch?: typeof fetch }).__ucNodeFetch || fetch;
+  return nodeFetch(request.url, init).then((res) => {
+    const out = new Headers(res.headers);
+    out.delete('content-encoding');
+    out.delete('content-length');
+    out.delete('transfer-encoding');
+    if (!out.has('access-control-allow-origin')) {
+      out.set('access-control-allow-origin', '*');
+      out.set('access-control-allow-headers', '*');
+      out.set('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+    }
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out });
+  }).catch(() => new Response('', { status: 502 }));
 }
 
 app.on('second-instance', (_event, argv) => {
@@ -597,7 +678,19 @@ app.whenReady().then(async () => {
   registerWorldProtocol();
   registerWallpaperProtocol();
   registerSpeechIpc();
+  registerScreenShareIpc();
   registerDeepLinkScheme();
+  // Старый адрес после смены IP остаётся в кэше Chromium до перезапуска.
+  // Сбрасываем его до первого запроса к сайту и ещё раз, если fetch уже упал.
+  await session.defaultSession.clearHostResolverCache();
+  // Окно больше не открывает TLS само: BoringSSL шлёт ML-KEM и рукопожатие рвётся.
+  // Ответ забирает тот же fetch, что и основной процесс, уже на кривой X25519.
+  protocol.handle('https', (request) => browserHttps(request));
+  setNetworkRecovery(async () => {
+    // closeAllConnections здесь же обрывал запросы, которые окно уже отдало
+    // в перехватчик HTTPS, и после одной ошибки молчала вся сеть.
+    await session.defaultSession.clearHostResolverCache();
+  });
   installApiTransport((base) => {
     adoptEdge(base, 'запрос ушёл на запасной край');
   });
@@ -610,10 +703,26 @@ app.whenReady().then(async () => {
     if (typeof base !== 'string') return;
     adoptEdge(base, 'рендерер перешёл на запасной край');
   });
+  ipcMain.handle('connection:get', () => readConnectionRoute());
+  ipcMain.handle('connection:set', (_event, route: unknown) => {
+    const id = route === 'eu' ? 'eu' : 'ru';
+    const previous = readConnectionRoute();
+    applyConnectionRoute(id);
+    setRussiaPin(id === 'ru');
+    // Правило Chromium задаётся до окна. Без перезапуска часть соединений останется на старом адресе.
+    if (previous !== id) {
+      app.relaunch();
+      app.exit(0);
+    }
+    return id;
+  });
+  ipcMain.handle('net:probe-rtt', (_event, hosts: unknown) => probeHosts(hosts));
+  ipcMain.handle('net:region-rtt', () => regionRtt());
   // До окна: preload и рендерер читают уже выбранный край из окружения.
   await selectEdge();
   startEdgeWatch();
   createWindow();
+  startClientPresence(() => mainWindow);
 
   // Холодный старт по ссылке: ОС передаёт её в аргументах процесса. Задача
   // складывается в очередь и уходит рендереру, когда тот сообщит о готовности.
@@ -669,6 +778,13 @@ ipcMain.on('window:maximize', (event) => {
 
 ipcMain.on('window:close', (event) => {
   BrowserWindow.fromWebContents(event.sender)?.close();
+});
+
+ipcMain.on('cream:devtools', (event, on: unknown) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win) return;
+  if (on) win.webContents.openDevTools({ mode: 'detach' });
+  else win.webContents.closeDevTools();
 });
 
 ipcMain.handle('console:open', () => {
@@ -1023,32 +1139,102 @@ ipcMain.handle('news:get', async (_event, id: string, lang?: string) => {
 // ===== AI-агент через сайт (прокси Timeweb + MCP tools на клиенте) =====
 
 registerAiToolIpc();
-function tcpRtt(host: string, port: number): Promise<number | null> {
+function warmMedian(samples: number[]): number | null {
+  if (samples.length < 3) return null;
+  const warm = samples.slice(1).sort((a, b) => a - b);
+  return warm[Math.floor(warm.length / 2)] ?? null;
+}
+
+function tcpOnce(host: string, port: number): Promise<number | null> {
   return new Promise((resolve) => {
     const started = Date.now();
-    const socket = tcp.connect({ host, port });
+    const socket = tcp.connect({ host, port, family: 4 });
+    let settled = false;
     const finish = (ms: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       socket.removeAllListeners();
       socket.destroy();
       resolve(ms);
     };
-    const timer = setTimeout(() => finish(null), 1500);
+    const timer = setTimeout(() => finish(null), 700);
     socket.once('connect', () => {
-      clearTimeout(timer);
-      finish(Math.max(1, Date.now() - started));
+      const ms = Math.min(10_000, Date.now() - started);
+      // Ноль миллисекунд — локальный туннель, а не круговой путь.
+      finish(ms > 0 ? ms : null);
     });
-    socket.once('error', () => {
+    socket.once('error', () => finish(null));
+  });
+}
+
+async function warmTcpRtt(host: string, port: number): Promise<number | null> {
+  await tcpOnce(host, port);
+  const samples: number[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const ms = await tcpOnce(host, port);
+    if (ms != null) samples.push(ms);
+  }
+  return warmMedian(samples);
+}
+
+function stunOnce(host: string, port: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    const packet = Buffer.alloc(20);
+    packet.writeUInt16BE(0x0001, 0);
+    packet.writeUInt16BE(0, 2);
+    packet.writeUInt32BE(0x2112a442, 4);
+    for (let i = 8; i < 20; i += 1) packet[i] = Math.floor(Math.random() * 256);
+    const started = Date.now();
+    let settled = false;
+    const finish = (ms: number | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      finish(null);
+      socket.removeAllListeners();
+      try {
+        socket.close();
+      } catch {
+        /* сокет уже закрыт */
+      }
+      resolve(ms);
+    };
+    const timer = setTimeout(() => finish(null), 400);
+    socket.once('message', (msg) => {
+      if (msg.length < 20 || !msg.subarray(8, 20).equals(packet.subarray(8, 20))) {
+        finish(null);
+        return;
+      }
+      const ms = Math.min(10_000, Date.now() - started);
+      finish(ms > 0 ? ms : null);
+    });
+    socket.once('error', () => finish(null));
+    socket.send(packet, port, host, (err) => {
+      if (err) finish(null);
     });
   });
 }
 
+async function stunRtt(host: string, port: number): Promise<number | null> {
+  const samples: number[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const ms = await stunOnce(host, port);
+    if (ms == null) continue;
+    // Первая удачная проба — прогрев пути, в медиану не входит.
+    samples.push(ms);
+  }
+  return warmMedian(samples);
+}
+
 // Пинг голоса — это путь до голосового реле, а не запрос к сайту.
 ipcMain.handle('voice:rtt', async (_event, host: unknown) => {
-  const name = String(host || '').trim();
+  const raw = String(host || '').trim();
+  const name = raw === '201.34.133.15' || !raw ? '46.149.68.113' : raw;
   if (!/^[A-Za-z0-9.:-]{1,253}$/.test(name) || name.includes('..')) return null;
-  return tcpRtt(name, 3478);
+  const stun = await stunRtt(name, 3478);
+  if (stun != null) return stun;
+  return warmTcpRtt(name, 3478);
 });
 
 // ===== Баг-трекер: вход с сайта и отчёт из настроек =====
@@ -1147,6 +1333,8 @@ ipcMain.handle('bugs:tags', async () => {
 });
 
 registerMessengerIpc();
+registerSocialIpc();
+registerProfileLinkIpc();
 setMessengerTokenProvider(() => getMessengerSessionToken());
 registerGameRelayIpc();
 registerHostedServersIpc();

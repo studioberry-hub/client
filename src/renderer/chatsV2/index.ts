@@ -4,6 +4,7 @@ import {
   ALL,
   S,
   activeKey,
+  conv,
   invalidate,
   loadDetail,
   loadEndpoints,
@@ -21,59 +22,90 @@ import {
   userOf,
   type Region,
 } from './store';
-import { C, V, callAccept, callDecline, rtcInit, rtcShutdown, sampleVoicePing } from './rtc';
+import { C, V, bindScreenPreviews, callAccept, callDecline, rtcInit, rtcShutdown, sampleVoicePing } from './rtc';
+import { closeVoicePingPop, refreshVoicePingPop } from './voicePing';
 import { bindTooltips, layer, toast } from './overlays';
-import { assetUrl, avatarHtml, esc, sameId } from './util';
-import { bindRailDnd, renderRail } from './views/rail';
-import { groupIcon, renderHomeList, renderHomeTop, renderServerList, renderServerTop, renderVoicePanel, tickTimers } from './views/sidebar';
+import { assetUrl, avatarHtml, cssUrl, esc, patchUserFace, sameId } from './util';
+import { bindRailDnd, renderRail, syncRail } from './views/rail';
+import { dockLive, groupIcon, liveStrip, renderDock, renderDockRow, renderHomeList, renderHomeTop, renderServerList, renderServerTop, syncSidebar, tickTimers } from './views/sidebar';
 import { worldsRev } from './worlds';
-import { lanHostStamp } from '../messenger/ui';
-import { probeWorldPings, renderFriendsBody, renderFriendsHead, renderInvitesBody, renderInvitesHead, renderWorldsBody, renderWorldsHead } from './views/home';
+import { lanHostStamp, refreshLanHost } from '../messenger/ui';
+import { probeWorldPings, renderFriendsBody, renderFriendsHead, renderInvitesBody, renderInvitesHead, renderWorldsBody, renderWorldsHead, syncFriendsBody } from './views/home';
 import { chatShell, feedCtx, feedEl, paintFeed, renderChannelHead, renderComposer, renderDmHead, renderGroupHead, renderVoiceHead } from './views/chat';
-import { refreshUserPopout, renderAside } from './views/aside';
+import { bindBadgeCards, patchMemberFace, patchMemberPresence, refreshServerPopout, refreshUserPopout, renderAside, syncMembersAside } from './views/aside';
+import { patchNicknameMarks } from './social';
 import { renderDmCallArea, renderGroupCallArea, renderVoiceStage } from './views/voice';
 import { setModalHooks } from './views/modals';
+import { channelDragActive } from './channelDrag';
 import { ack, forwardTo, openDm, openFriends, openGroup, openInvites, openServer, wsSend } from './nav';
+import { discoverServers, loadSocial, refreshDiscover, syncRooms } from './social';
+import { renderTravelBody, renderTravelHead } from './views/travel';
+import { renderPrimeBody, renderPrimeHead } from './views/prime';
 import { autosize, bindActions, focusComposer, focusEditBox, rememberHome } from './actions';
 import { chatsTabActive, onWs, setPresence } from './ws';
+import { bindChatScrollbars, syncChatScrollbars } from './scrollOverlay';
+import { applyColWidths, bindColResize, syncColResize } from './colResize';
 import type { ChatsApi, ChatsController, HomeChatPreview } from './types';
 
 // ===== Разметка корня =====
 
 const ROOT_HTML = `
-  <nav class="cv2-rail" id="cv2-rail" aria-label="Серверы"></nav>
+  <div class="cv2-left">
+    <div class="cv2-left__cols">
+      <nav class="cv2-rail" id="cv2-rail" aria-label="Серверы"></nav>
+      <aside class="cv2-side" id="cv2-side">
+        <div class="cv2-side__top" id="cv2-side-top"></div>
+        <div class="cv2-side__scroll" id="cv2-side-list"></div>
+        <div class="cv2-side__voice" id="cv2-side-voice"></div>
+      </aside>
+    </div>
+    <div class="cv2-dock" id="cv2-dock"></div>
+  </div>
   <div class="cv2-body">
-    <aside class="cv2-side" id="cv2-side">
-      <div class="cv2-side__top" id="cv2-side-top"></div>
-      <div class="cv2-side__scroll" id="cv2-side-list"></div>
-      <div class="cv2-side__voice" id="cv2-side-voice"></div>
-    </aside>
     <div class="cv2-scrim" data-act="toggle-sidebar"></div>
     <main class="cv2-main" id="cv2-main">
       <header class="cv2-head" id="cv2-head"></header>
       <div class="cv2-content" id="cv2-content"></div>
     </main>
+    <aside class="cv2-aside" id="cv2-aside"></aside>
   </div>`;
 
 let root: HTMLElement;
 const $ = (id: string) => document.getElementById(id);
+let dockCollapseTimer = 0;
 
 // ===== Сигнатура основного экрана =====
 
 /** Пока сигнатура не меняется, лента и поле ввода не пересоздаются (фокус, прокрутка, черновик целы). */
 function mainSig(): string {
   const v = S.view;
-  if (v.kind === 'friends') return `friends:${v.tab}:${worldsRev()}`;
+  if (v.kind === 'friends') return `friends:${v.tab}:${worldsRev()}:${S.ui.friendsQuery}`;
   if (v.kind === 'worlds') return `worlds:${worldsRev()}:${lanHostStamp()}`;
   if (v.kind === 'invites') return 'invites';
+  if (v.kind === 'travel') return `travel:${discoverServers().map((s) => `${s.id}:${s.bannerUrl || ''}:${s.primaryBadge?.id || s.badges?.[0]?.id || ''}:${s.tag?.name || ''}`).join(',')}`;
+  if (v.kind === 'prime') return `prime:${S.friends.friends.length}:${S.me.id || ''}`;
   if (v.kind === 'dm') return `dm:${v.peerId}`;
   if (v.kind === 'group') return `group:${v.roomId}:${S.details.has(v.roomId) ? 1 : 0}`;
-  if (v.voiceId) return `voice:${v.roomId}:${v.voiceId}`;
-  return `ch:${v.roomId}:${v.channelId ?? 0}:${S.details.has(v.roomId) ? 1 : 0}`;
+  if (v.kind === 'server' && v.voiceId) return `voice:${v.roomId}:${v.voiceId}`;
+  if (v.kind === 'server') return `ch:${v.roomId}:${v.channelId ?? 0}:${S.details.has(v.roomId) ? 1 : 0}`;
+  return 'home';
 }
 
 let paintedSig = '';
 let paintedFeedKey = '';
+const parkedChats = new Map<string, HTMLElement>();
+
+function parkChat(key: string, node: HTMLElement): void {
+  parkedChats.delete(key);
+  parkedChats.set(key, node);
+  node.remove();
+  while (parkedChats.size > 3) {
+    const oldest = parkedChats.keys().next().value;
+    if (oldest == null) break;
+    parkedChats.get(oldest)?.remove();
+    parkedChats.delete(oldest);
+  }
+}
 
 // ===== Регионы =====
 
@@ -86,6 +118,7 @@ function paintLayout(): void {
 function paintRail(): void {
   const el = $('cv2-rail');
   if (!el) return;
+  if (el.childElementCount && syncRail(el)) return;
   const list = el.querySelector('#cv2-rail-list');
   const top = list?.scrollTop ?? 0;
   el.innerHTML = renderRail();
@@ -95,13 +128,19 @@ function paintRail(): void {
 
 function homeMode(): boolean {
   const k = S.view.kind;
-  return k === 'friends' || k === 'worlds' || k === 'invites' || k === 'dm' || k === 'group';
+  return k === 'friends' || k === 'worlds' || k === 'invites' || k === 'dm' || k === 'group' || k === 'travel' || k === 'prime';
 }
 
-function paintSidebar(): void {
+function paintSidebar(voiceDirty = false): void {
   const top = $('cv2-side-top');
   const list = $('cv2-side-list');
   if (!top || !list) return;
+  // Пока канал тащат, список нельзя пересобирать: иначе строка пропадёт из-под указателя.
+  if (channelDragActive()) return;
+  if (!voiceDirty && list.childElementCount && syncSidebar(top, list)) {
+    applyChannelBanner();
+    return;
+  }
   const scroll = list.scrollTop;
   const v = S.view;
   if (homeMode()) {
@@ -118,7 +157,7 @@ function paintSidebar(): void {
 function paintBanner(el: HTMLElement | null, url: string): void {
   if (!el) return;
   el.classList.toggle('has-banner', Boolean(url));
-  if (url) el.style.setProperty('--cv2-banner', `url("${url.replace(/"/g, '%22')}")`);
+  if (url) el.style.setProperty('--cv2-banner', `url("${cssUrl(url)}")`);
   else el.style.removeProperty('--cv2-banner');
 }
 
@@ -149,9 +188,122 @@ function paintSteady(el: HTMLElement, html: string): void {
   if (had) el.firstElementChild?.classList.add('is-steady');
 }
 
+/** Обновляет полосу войса и строку профиля по отдельности, без полной пересборки дока. */
+function patchDockParts(el: HTMLElement): void {
+  let liveIn = el.querySelector<HTMLElement>('.cv2-dock__live-in');
+  let row = el.querySelector<HTMLElement>('.cv2-dock__row');
+  if (!liveIn || !row) {
+    el.innerHTML = renderDock();
+    liveIn = el.querySelector<HTMLElement>('.cv2-dock__live-in');
+    row = el.querySelector<HTMLElement>('.cv2-dock__row');
+    if (liveIn) liveIn.dataset.html = liveStrip();
+    if (row) row.dataset.html = renderDockRow();
+    return;
+  }
+  const nextLive = liveStrip();
+  if (liveIn && liveIn.dataset.html !== nextLive) {
+    liveIn.dataset.html = nextLive;
+    liveIn.innerHTML = nextLive;
+  }
+  const nextRow = renderDockRow();
+  if (row && row.dataset.html !== nextRow) {
+    row.dataset.html = nextRow;
+    row.outerHTML = nextRow;
+    const fresh = el.querySelector<HTMLElement>('.cv2-dock__row');
+    if (fresh) fresh.dataset.html = nextRow;
+  }
+}
+
+/** Сворачивает полосу войса той же анимацией, что и появление, только в обратную сторону. */
+function startDockCollapse(el: HTMLElement): void {
+  window.clearTimeout(dockCollapseTimer);
+  el.classList.add('is-collapsing');
+  el.classList.remove('is-live');
+  const finish = () => {
+    if (!el.classList.contains('is-collapsing')) return;
+    window.clearTimeout(dockCollapseTimer);
+    el.classList.remove('is-collapsing');
+    if (dockLive()) {
+      patchDockParts(el);
+      el.classList.add('is-live');
+      return;
+    }
+    const liveIn = el.querySelector<HTMLElement>('.cv2-dock__live-in');
+    if (liveIn) {
+      liveIn.dataset.html = '';
+      liveIn.innerHTML = '';
+    }
+    patchDockParts(el);
+    el.classList.toggle('is-live', dockLive());
+  };
+  if (document.documentElement.classList.contains('animations-off')) {
+    finish();
+    return;
+  }
+  const liveEl = el.querySelector('.cv2-dock__live');
+  const onEnd = (ev: Event) => {
+    const te = ev as TransitionEvent;
+    if (te.target !== liveEl || te.propertyName !== 'grid-template-rows') return;
+    liveEl?.removeEventListener('transitionend', onEnd);
+    finish();
+  };
+  liveEl?.addEventListener('transitionend', onEnd);
+  // Если transitionend не пришёл, всё равно закрываем полосу после длительности анимации.
+  dockCollapseTimer = window.setTimeout(finish, 360);
+}
+
+function paintDock(): void {
+  const el = $('cv2-dock');
+  if (!el) return;
+  const live = dockLive();
+  if (el.classList.contains('is-collapsing')) {
+    // Повторный вход во время сворачивания отменяет закрытие и снова раскрывает полосу.
+    if (live) {
+      window.clearTimeout(dockCollapseTimer);
+      el.classList.remove('is-collapsing');
+      patchDockParts(el);
+      el.classList.remove('is-live');
+      void el.offsetHeight;
+      requestAnimationFrame(() => el.classList.add('is-live'));
+    }
+    return;
+  }
+  const wasLive = el.classList.contains('is-live');
+  // Выход из войса: сначала сворачиваем текущую полосу, строку профиля не трогаем.
+  if (!live && wasLive) {
+    startDockCollapse(el);
+    return;
+  }
+  if (live && !wasLive) {
+    patchDockParts(el);
+    el.classList.remove('is-live');
+    void el.offsetHeight;
+    requestAnimationFrame(() => el.classList.add('is-live'));
+    return;
+  }
+  patchDockParts(el);
+  el.classList.toggle('is-live', live);
+}
+
 function paintVoice(): void {
   const el = $('cv2-side-voice');
-  if (el) paintSteady(el, renderVoicePanel());
+  if (el && el.dataset.html !== '') {
+    el.dataset.html = '';
+    el.innerHTML = '';
+  }
+  paintDock();
+  // Состав канала живёт в боковой колонке и на сцене. Сцена должна обновиться вместе с голосом, даже если лента чата не менялась.
+  const v = S.view;
+  const content = $('cv2-content');
+  if (content && v.kind === 'server' && v.voiceId) {
+    const stage = content.querySelector('.cv2-stage');
+    const html = renderVoiceStage(v.roomId, v.voiceId);
+    if (stage && content.dataset.stageHtml !== html) {
+      content.dataset.stageHtml = html;
+      stage.outerHTML = html;
+    }
+  }
+  bindScreenPreviews();
   paintRing();
   paintPill();
 }
@@ -160,9 +312,11 @@ function paintHeader(): void {
   const el = $('cv2-head');
   if (!el) return;
   const v = S.view;
-  if (v.kind === 'friends') el.innerHTML = renderFriendsHead(v.tab);
+  if (v.kind === 'friends') el.innerHTML = '';
   else if (v.kind === 'worlds') el.innerHTML = renderWorldsHead();
   else if (v.kind === 'invites') el.innerHTML = renderInvitesHead();
+  else if (v.kind === 'travel') el.innerHTML = renderTravelHead();
+  else if (v.kind === 'prime') el.innerHTML = renderPrimeHead();
   else if (v.kind === 'dm') el.innerHTML = renderDmHead(v.peerId);
   else if (v.kind === 'group') el.innerHTML = renderGroupHead(v.roomId);
   else if (v.voiceId) el.innerHTML = renderVoiceHead(v.roomId, v.voiceId);
@@ -189,15 +343,65 @@ function paintCall(): void {
   const html = callAreaHtml();
   paintSteady(el, html);
   el.classList.toggle('is-on', Boolean(html));
+  bindScreenPreviews();
+}
+
+let asideHideTimer = 0;
+
+function animationsOff(): boolean {
+  return document.documentElement.classList.contains('animations-off');
 }
 
 function paintAside(): void {
   const el = $('cv2-aside');
   if (!el) return;
   const html = renderAside();
-  el.innerHTML = html;
-  el.classList.toggle('is-open', Boolean(html));
-  el.closest('.cv2-chat')?.classList.toggle('has-aside', Boolean(html));
+  const wantOpen = Boolean(html);
+  // Повторная отрисовка того же списка участников сбрасывает прокрутку и грузит чат.
+  if (wantOpen) {
+    if (asideHideTimer) {
+      window.clearTimeout(asideHideTimer);
+      asideHideTimer = 0;
+    }
+    // Чат канала держит ленту и черновик: каркас не пересобираем, пока открыт тот же канал.
+    const liveVoiceChat = el.querySelector('.cv2-vchat #cv2-feed');
+    const keepVoiceChat = Boolean(liveVoiceChat && html.includes('cv2-vchat') && liveVoiceChat.getAttribute('data-key') === feedCtx()?.key);
+    if (!keepVoiceChat && el.dataset.asideHtml !== html) {
+      const scroller = el.querySelector<HTMLElement>('.cv2-aside__scroll');
+      const top = scroller?.scrollTop ?? 0;
+      // Тот же состав участников оставляем живыми строками: иначе список мигает на каждом статусе и аватаре.
+      if (!syncMembersAside(el, html)) el.innerHTML = html;
+      el.dataset.asideHtml = html;
+      const next = el.querySelector<HTMLElement>('.cv2-aside__scroll');
+      if (next) next.scrollTop = top;
+    } else if (keepVoiceChat) {
+      el.dataset.asideHtml = html;
+    }
+    // Закрытая ширина должна успеть примениться, иначе открытие проходит без перехода.
+    if (!el.classList.contains('is-open') && !animationsOff()) {
+      el.classList.remove('is-open');
+      void el.offsetWidth;
+    }
+    el.classList.add('is-open');
+  } else if (el.classList.contains('is-open') || el.innerHTML) {
+    el.classList.remove('is-open');
+    const wipe = () => {
+      asideHideTimer = 0;
+      if (el.classList.contains('is-open') || renderAside()) return;
+      el.dataset.asideHtml = '';
+      el.innerHTML = '';
+      syncColResize(root);
+    };
+    if (animationsOff()) wipe();
+    else {
+      if (asideHideTimer) window.clearTimeout(asideHideTimer);
+      asideHideTimer = window.setTimeout(wipe, 300);
+    }
+  }
+  patchNicknameMarks(el);
+  patchNicknameMarks(document.getElementById('cv2-feed'));
+  document.querySelector('.cv2-chat')?.classList.toggle('has-aside', wantOpen || el.classList.contains('is-open'));
+  syncColResize(root);
 }
 
 type FocusMemo = { input: string; start: number | null; end: number | null } | null;
@@ -217,7 +421,7 @@ function restoreFocus(scope: HTMLElement): void {
 }
 
 /** Возвращает true, если экран построен заново (лента уже отрисована). */
-function paintMain(): boolean {
+function paintMain(feedDirty = false): boolean {
   const content = $('cv2-content');
   if (!content) return false;
   const sig = mainSig();
@@ -232,24 +436,60 @@ function paintMain(): boolean {
   const prevSig = paintedSig;
   paintedSig = sig;
   content.classList.remove('is-enter');
-  if (v.kind === 'friends') content.innerHTML = renderFriendsBody(v.tab);
+  const next = isChat ? feedCtx() : null;
+  const chat = content.querySelector<HTMLElement>('.cv2-chat');
+  if (chat && paintedFeedKey && next?.key !== paintedFeedKey) parkChat(paintedFeedKey, chat);
+  if (v.kind === 'friends') {
+    // Тот же список друзей не пересобираем: иначе аватары мигают и клик не доходит.
+    if (!(sig === prevSig && syncFriendsBody(content, v.tab))) content.innerHTML = renderFriendsBody(v.tab);
+  }
   else if (v.kind === 'worlds') {
     content.innerHTML = renderWorldsBody();
     probeWorldPings();
   }
   else if (v.kind === 'invites') content.innerHTML = renderInvitesBody();
-  else if (v.kind === 'server' && v.voiceId) content.innerHTML = renderVoiceStage(v.roomId, v.voiceId);
+  else if (v.kind === 'prime') content.innerHTML = renderPrimeBody();
+  else if (v.kind === 'travel') {
+    content.innerHTML = renderTravelBody();
+    void refreshDiscover().then(() => {
+      if (S.view.kind === 'travel') content.innerHTML = renderTravelBody();
+    });
+  }
+  else if (v.kind === 'server' && v.voiceId) {
+    // Сцена канала занимает основную колонку; чат открывается отдельно в правой панели.
+    const stage = renderVoiceStage(v.roomId, v.voiceId);
+    content.innerHTML = stage;
+    content.dataset.stageHtml = stage;
+    bindScreenPreviews();
+  }
   else if (v.kind === 'server' && !v.channelId) {
     content.innerHTML = S.details.has(v.roomId)
       ? `<div class="cv2-empty is-big"><div class="cv2-empty__art">${channelMark('text', 48)}</div><div class="cv2-empty__title">Здесь пока нет текстовых каналов</div><div class="cv2-empty__text">Создайте канал, чтобы начать общение.</div></div>`
       : '<div class="cv2-spinner is-center"></div>';
   } else {
-    const ctx = feedCtx();
+    const ctx = next;
     if (!ctx) {
       content.innerHTML = '<div class="cv2-spinner is-center"></div>';
       paintedSig = '';
       return true;
     }
+    const parked = parkedChats.get(ctx.key) || null;
+    if (parked) parkedChats.delete(ctx.key);
+    const live = content.querySelector<HTMLElement>('.cv2-chat');
+    const holder = parked || (live?.querySelector('#cv2-feed')?.getAttribute('data-key') === ctx.key ? live : null);
+    const feed = holder?.querySelector<HTMLElement>('#cv2-feed');
+    const sameRev = Boolean(feed && feed.dataset.key === ctx.key && feed.dataset.rev === String(conv(ctx.key).rev));
+    const skel = Boolean(feed?.querySelector('.cv2-feed__skel'));
+    // Скелет с тем же rev — ещё не беседа. Его нельзя оставлять на экране.
+    if (!feedDirty && holder && sameRev && !skel) {
+      if (parked) content.replaceChildren(parked);
+      paintedFeedKey = ctx.key;
+      paintCall();
+      paintAside();
+      restoreFocus(content);
+      return true;
+    }
+    parked?.remove();
     content.innerHTML = chatShell(ctx, renderAside());
     paintCall();
     paintedFeedKey = '';
@@ -265,6 +505,13 @@ function paintMain(): boolean {
     content.classList.add('is-enter');
   }
   restoreFocus(content);
+  paintAside();
+  if (v.kind === 'server' && v.voiceId && S.ui.voiceChatOpen) {
+    paintedFeedKey = '';
+    paintFeedNow();
+    const ta = root.querySelector<HTMLTextAreaElement>('.cv2-vchat [data-input="composer"]');
+    if (ta) autosize(ta);
+  }
   return true;
 }
 
@@ -278,7 +525,8 @@ function paintFeedNow(): void {
 
 function paintComposer(): void {
   const ctx = feedCtx();
-  const old = root.querySelector<HTMLElement>('.cv2-composer');
+  // Пересобираем весь нижний блок: плашка ответа стоит рядом с полем, а не внутри него.
+  const old = root.querySelector<HTMLElement>('.cv2-foot') || root.querySelector<HTMLElement>('.cv2-composer');
   if (!ctx || !old) return;
   const ta = old.querySelector<HTMLTextAreaElement>('[data-input="composer"]');
   if (ta) {
@@ -387,12 +635,13 @@ function render(regions: Set<Region>): void {
   };
   if (regions.has('layout') || regions.has('main')) step('layout', paintLayout);
   if (regions.has('rail')) step('rail', paintRail);
-  if (regions.has('sidebar')) step('sidebar', paintSidebar);
-  if (regions.has('voice')) step('voice', paintVoice);
+  if (regions.has('sidebar')) step('sidebar', () => paintSidebar(regions.has('voice')));
+  if (regions.has('voice') || regions.has('sidebar')) step('voice', paintVoice);
+  else step('dock', paintDock);
   let rebuilt = false;
   if (regions.has('main')) {
     try {
-      rebuilt = paintMain();
+      rebuilt = paintMain(regions.has('feed'));
     } catch (e) {
       console.warn('[chatsV2] paint', 'main', e);
     }
@@ -403,7 +652,11 @@ function render(regions: Set<Region>): void {
   if (regions.has('feed') && !rebuilt) step('feed', paintFeedNow);
   if (regions.has('composer')) step('composer', paintComposer);
   if (regions.has('badge') || regions.has('rail')) step('badge', paintBadge);
-  if (regions.has('aside')) step('popout', refreshUserPopout);
+  if (regions.has('aside')) {
+    step('popout', refreshUserPopout);
+    step('server-popout', refreshServerPopout);
+  }
+  syncChatScrollbars(root);
 }
 
 // ===== Загрузка =====
@@ -416,6 +669,7 @@ async function boot(): Promise<void> {
   if (pop) {
     // Окно уже на экране. Тянем только списки, чтобы сразу открыть нужный диалог.
     await Promise.all([loadEndpoints(), loadMe(), loadLists()]);
+    await syncRooms(S.rooms);
     S.booted = true;
     try {
       await applyPopoutTarget();
@@ -428,20 +682,31 @@ async function boot(): Promise<void> {
   }
   await loadEndpoints();
   await Promise.all([loadMe(), loadLists(), loadFriends(), loadInbox()]);
+  await syncRooms(S.rooms);
   S.booted = true;
-  // Детали групп нужны сразу: id текстового и голосового канала звонка
-  await Promise.all(S.rooms.filter((r) => r.kind === 'group').map((r) => loadDetail(r.id)));
-  const v = S.view;
-  if (v.kind === 'server' || v.kind === 'group') {
-    if (!roomById(v.roomId)) openFriends();
-    else {
-      await loadDetail(v.roomId);
-      void loadMembers(v.roomId).then(() => invalidate('aside'));
-    }
-  }
   if (S.loadError) toast(S.loadError, 'error');
+  // Списки уже на экране: рельс и сайдбар кликабельны, детали не держат весь чат.
   invalidate(...ALL, 'header', 'feed');
   window.dispatchEvent(new CustomEvent('gs-home-chats'));
+  const groups = S.rooms.filter((r) => r.kind === 'group');
+  void (async () => {
+    for (const r of groups) {
+      await loadDetail(r.id);
+      invalidate('rail', 'sidebar', 'voice');
+    }
+  })();
+  const v = S.view;
+  if (v.kind === 'server' || v.kind === 'group') {
+    const room = roomById(v.roomId);
+    if (!room) openFriends();
+    else if (room.kind === 'group') void openGroup(v.roomId);
+    else {
+      void loadDetail(v.roomId).then(() => {
+        invalidate('sidebar', 'main', 'header');
+        void loadMembers(v.roomId).then(() => invalidate('aside'));
+      });
+    }
+  }
 }
 
 /** Параметры отдельного окна: ?cv2pop=dm|server|group&id=&t= */
@@ -565,7 +830,7 @@ function resetSession(): void {
   S.chUnread.clear();
   S.voiceMembers.clear();
   S.booted = false;
-  S.view = { kind: 'friends', tab: 'online' };
+  S.view = { kind: 'friends', tab: 'all' };
   paintedSig = '';
   paintedFeedKey = '';
   invalidate(...ALL, 'header');
@@ -597,6 +862,10 @@ export function initChats(api: ChatsApi): ChatsController {
     forward: forwardTo,
   });
   bindActions(root);
+  bindBadgeCards();
+  applyColWidths(root);
+  bindColResize(root);
+  bindChatScrollbars(root);
   bindTooltips(root);
   bindTooltips(layer());
   const rail = $('cv2-rail');
@@ -645,12 +914,48 @@ export function initChats(api: ChatsApi): ChatsController {
   new ResizeObserver(syncCompact).observe(root);
   syncCompact();
 
+  let paintedLan = '';
+  window.addEventListener('cv2-presence', (event) => {
+    const uid = Number((event as CustomEvent<{ uid?: number }>).detail?.uid);
+    if (uid) patchMemberPresence(uid);
+  });
+  window.addEventListener('cv2-face', (event) => {
+    const detail = (event as CustomEvent<{ uid?: number; url?: string }>).detail;
+    const uid = Number(detail?.uid);
+    if (uid && detail?.url) {
+      patchMemberFace(uid, detail.url);
+      patchUserFace(uid, detail.url);
+    }
+  });
+  window.addEventListener('cv2-lan-host', () => {
+    if (!root.isConnected || S.view.kind !== 'worlds') return;
+    const stamp = lanHostStamp();
+    if (stamp === paintedLan) return;
+    paintedLan = stamp;
+    invalidate('main', 'header', 'sidebar');
+  });
+  // Пока экран открыт, порт из лога подтягивается сам — событие могло прийти до подписки.
+  window.setInterval(() => {
+    if (!root.isConnected || S.view.kind !== 'worlds') return;
+    void refreshLanHost();
+  }, 2000);
+  void refreshLanHost();
+
   window.setInterval(() => {
     if (!root.isConnected) return;
     void sampleVoicePing().then(() => {
-      if (root.isConnected) tickTimers(root);
+      if (!root.isConnected) return;
+      tickTimers(root);
+      if (!dockLive()) closeVoicePingPop();
+      else refreshVoicePingPop();
     });
   }, 1000);
+
+  // Подстраховка, если SSE-событие выдачи бейджа не дошло. Частый опрос пересобирал список участников.
+  window.setInterval(() => {
+    if (!root.isConnected) return;
+    void loadSocial();
+  }, 20000);
 
   invalidate(...ALL, 'header');
 

@@ -141,8 +141,8 @@ function insert(nodes: Node[], item: Node | Ch, target: HTMLElement, place: 'bef
   return nodes;
 }
 
-function hit(e: DragEvent): { el: HTMLElement; place: 'before' | 'after' | 'into' } | null {
-  const raw = e.target as HTMLElement | null;
+function hitAt(x: number, y: number): { el: HTMLElement; place: 'before' | 'after' | 'into' } | null {
+  const raw = document.elementFromPoint(x, y) as HTMLElement | null;
   if (!raw?.closest) return null;
   const tree = raw.closest<HTMLElement>('.cv2-tree');
   if (!tree) return null;
@@ -150,12 +150,12 @@ function hit(e: DragEvent): { el: HTMLElement; place: 'before' | 'after' | 'into
   const ch = members ? (members.previousElementSibling as HTMLElement | null) : raw.closest<HTMLElement>('.cv2-ch');
   if (ch?.classList.contains('cv2-ch') && tree.contains(ch)) {
     const r = ch.getBoundingClientRect();
-    return { el: ch, place: e.clientY < r.top + r.height / 2 ? 'before' : 'after' };
+    return { el: ch, place: y < r.top + r.height / 2 ? 'before' : 'after' };
   }
   const head = raw.closest<HTMLElement>('.cv2-cat__head');
   if (head && tree.contains(head)) {
     const r = head.getBoundingClientRect();
-    return { el: head, place: e.clientY > r.top + r.height * 0.55 ? 'into' : 'before' };
+    return { el: head, place: y > r.top + r.height * 0.55 ? 'into' : 'before' };
   }
   const body = raw.closest<HTMLElement>('.cv2-cat__body');
   if (body && tree.contains(body)) return { el: body, place: 'into' };
@@ -218,7 +218,34 @@ async function commit(roomId: number, nodes: Node[]): Promise<void> {
   }
 }
 
+export function channelDragActive(): boolean {
+  return drag != null;
+}
+
+function clearDragMarks(root: HTMLElement): void {
+  root.querySelectorAll('.is-dragging, .is-drop-before, .is-drop-after, .is-drop-into').forEach((el) => {
+    el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after', 'is-drop-into');
+  });
+}
+
+function applyDrop(root: HTMLElement, current: Drag, where: { el: HTMLElement; place: 'before' | 'after' | 'into' } | null): void {
+  if (!where || !canReorder(current.roomId)) return;
+  let place = where.place;
+  if (current.type === 'category' && place === 'into') place = 'after';
+  const before = model(current.roomId);
+  const pulled = take(before, current);
+  if (!pulled.item) return;
+  const next = insert(pulled.nodes, pulled.item, where.el, place, current);
+  if (signature(before) === signature(next) || signature(model(current.roomId)) === signature(next)) return;
+  void commit(current.roomId, next);
+}
+
 export function bindChannelDrag(root: HTMLElement): void {
+  let handle: HTMLElement | null = null;
+  let startX = 0;
+  let startY = 0;
+  let moved = false;
+
   root.addEventListener(
     'click',
     (e) => {
@@ -229,56 +256,70 @@ export function bindChannelDrag(root: HTMLElement): void {
     },
     true,
   );
-  root.addEventListener('dragstart', (e) => {
-    const t = e.target as HTMLElement | null;
-    const handle = t?.closest<HTMLElement>('[data-drag]');
+
+  const stop = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+  };
+
+  const onMove = (e: PointerEvent) => {
     if (!handle) return;
-    if (t?.closest('button')) {
-      e.preventDefault();
-      return;
+    if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
+    if (!moved) {
+      const roomId = Number(handle.closest('.cv2-tree')?.getAttribute('data-room') || 0);
+      if (!roomId || !canReorder(roomId)) {
+        handle = null;
+        stop();
+        return;
+      }
+      const id = Number(handle.dataset.dragId);
+      drag =
+        handle.dataset.drag === 'category'
+          ? { roomId, type: 'category', id }
+          : { roomId, type: 'channel', kind: (handle.dataset.dragKind as Kind) || 'text', id };
+      handle.classList.add('is-dragging');
+      handle.style.pointerEvents = 'none';
+      moved = true;
     }
-    const roomId = Number(handle.closest('.cv2-tree')?.getAttribute('data-room') || 0);
-    if (!roomId || !canReorder(roomId)) {
-      e.preventDefault();
-      return;
-    }
-    const id = Number(handle.dataset.dragId);
-    drag = handle.dataset.drag === 'category' ? { roomId, type: 'category', id } : { roomId, type: 'channel', kind: (handle.dataset.dragKind as Kind) || 'text', id };
-    handle.classList.add('is-dragging');
-    e.dataTransfer?.setData('text/plain', 'cv2-order');
-    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
-  });
-  root.addEventListener('dragover', (e) => {
     if (!drag) return;
-    const where = hit(e);
+    const where = hitAt(e.clientX, e.clientY);
     if (!where || !where.el.closest('.cv2-tree')?.isConnected) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     mark(root, where.el, where.place, drag);
-  });
-  root.addEventListener('drop', (e) => {
-    if (!drag) return;
-    e.preventDefault();
-    e.stopPropagation();
+  };
+
+  const onUp = (e: PointerEvent) => {
+    stop();
     const current = drag;
-    const where = hit(e);
+    const didMove = moved;
+    const source = handle;
+    handle = null;
+    moved = false;
     drag = null;
+    if (source) source.style.pointerEvents = '';
+    clearDragMarks(root);
+    if (!didMove || !current) return;
     armSuppress();
-    root.querySelectorAll('.is-dragging, .is-drop-before, .is-drop-after, .is-drop-into').forEach((el) => el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after', 'is-drop-into'));
-    if (!where || !canReorder(current.roomId)) return;
-    let place = where.place;
-    if (current.type === 'category' && place === 'into') place = 'after';
-    const before = model(current.roomId);
-    const pulled = take(before, current);
-    if (!pulled.item) return;
-    const next = insert(pulled.nodes, pulled.item, where.el, place, current);
-    if (signature(before) === signature(next) || signature(model(current.roomId)) === signature(next)) return;
-    void commit(current.roomId, next);
-  });
-  root.addEventListener('dragend', () => {
-    if (drag) armSuppress();
-    drag = null;
-    root.querySelectorAll('.is-dragging, .is-drop-before, .is-drop-after, .is-drop-into').forEach((el) => el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after', 'is-drop-into'));
+    // Пока строка помечена как перетаскиваемая, elementFromPoint может попасть в неё саму.
+    source?.style.setProperty('pointer-events', 'none');
+    const where = hitAt(e.clientX, e.clientY);
+    source?.style.removeProperty('pointer-events');
+    applyDrop(root, current, where);
+  };
+
+  root.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const t = e.target as HTMLElement | null;
+    const next = t?.closest<HTMLElement>('[data-drag]');
+    if (!next || t?.closest('button')) return;
+    const roomId = Number(next.closest('.cv2-tree')?.getAttribute('data-room') || 0);
+    if (!roomId || !canReorder(roomId)) return;
+    handle = next;
+    startX = e.clientX;
+    startY = e.clientY;
+    moved = false;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   });
 }

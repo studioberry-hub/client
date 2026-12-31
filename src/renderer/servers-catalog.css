@@ -130,7 +130,8 @@ html.animations-off .scat-list.is-refreshing > .scat-card {
   height: 32px;
   padding: 0 10px;
   gap: 8px;
-  background: #2a2a2a;
+  /* Как соседние фильтры: сквозь плашку виден уже тонированный фон страницы. */
+  background: rgba(255, 255, 255, 0.05);
   border-radius: 10px;
   border: none;
   outline: 2px solid transparent;
@@ -499,8 +500,8 @@ html.animations-off .scat-skel {
 .scat-window {
   width: min(520px, 94vw);
   max-height: min(760px, calc(100% - 24px));
-  background: #202020;
-  border: 1px solid #313131;
+  background: var(--bg-base);
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #313131);
   border-radius: 10px;
   overflow: hidden;
   padding: 0;
@@ -522,7 +523,7 @@ html.animations-off .scat-skel {
 .scat-banner {
   display: none;
   height: 148px;
-  background: #161616 center / cover no-repeat;
+  background: var(--bg-deep) center / cover no-repeat;
   flex-shrink: 0;
 }
 
@@ -560,7 +561,7 @@ html.animations-off .scat-skel {
   width: 64px;
   height: 64px;
   margin: 0;
-  border: 3px solid #202020;
+  border: 3px solid var(--bg-base);
   z-index: 2;
 }
 
@@ -601,8 +602,8 @@ html.animations-off .scat-skel {
   height: 56px;
   border-radius: 12px;
   overflow: hidden;
-  background: #2a2a2a;
-  border: 2px solid #202020;
+  background: var(--bg-content);
+  border: 2px solid var(--bg-base);
   flex-shrink: 0;
   display: grid;
   place-items: center;
@@ -827,7 +828,7 @@ html.animations-off .scat-skel {
   border-radius: 12px;
   overflow: hidden;
   flex-shrink: 0;
-  background: #202020;
+  background: var(--bg-base);
   border: 1px solid rgba(255, 255, 255, 0.08);
   display: grid;
   place-items: center;
@@ -1197,6 +1198,204 @@ html.animations-off .scat-ping {
 .scat-pick:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+/* ===== Карточка сервера: воздух, стекло 5% и радиус 10px ===== */
+
+#modal-srv-info .scat-window {
+  width: min(600px, 94vw);
+  background: var(--bg-base);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+}
+
+#modal-srv-info .scat-window > .modal-close {
+  top: 12px;
+  right: 12px;
+  width: 28px;
+  height: 28px;
+  border-radius: 10px;
+  background: rgba(22, 22, 22, 0.72);
+  color: rgba(255, 255, 255, 0.86);
+}
+
+#modal-srv-info .scat-window > .modal-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+#modal-srv-info .scat-banner {
+  height: 176px;
+}
+
+#modal-srv-info .scat-window.is-cover .scat-banner {
+  position: relative;
+}
+
+#modal-srv-info .scat-window.is-cover .scat-banner::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 64px;
+  background: linear-gradient(to bottom, transparent, var(--bg-base));
+  pointer-events: none;
+}
+
+#modal-srv-info .scat-window .scat-head {
+  gap: 14px;
+  align-items: center;
+  padding: 18px 52px 4px 18px;
+}
+
+#modal-srv-info .scat-window.is-cover .scat-head {
+  padding: 8px 18px 0 96px;
+  min-height: 52px;
+}
+
+#modal-srv-info .scat-window.is-cover .scat-logo {
+  top: -36px;
+  left: 18px;
+  width: 68px;
+  height: 68px;
+  border-radius: 10px;
+}
+
+#modal-srv-info .scat-logo {
+  width: 60px;
+  height: 60px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+#modal-srv-info .scat-title {
+  font-size: 18px;
+  line-height: 22px;
+}
+
+#modal-srv-info .scat-addr {
+  margin-top: 6px;
+  gap: 8px;
+}
+
+#modal-srv-info #srv-info-body {
+  padding: 16px 18px 8px;
+  gap: 14px;
+}
+
+#modal-srv-info .scat-desc-full {
+  color: rgba(255, 255, 255, 0.86);
+}
+
+#modal-srv-info .scat-tag {
+  border-radius: 10px;
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#modal-srv-info .scat-pack-card,
+#modal-srv-info .scat-live,
+#modal-srv-info .scat-now,
+#modal-srv-info .scat-sum {
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#modal-srv-info .scat-live {
+  gap: 12px;
+  padding: 14px;
+}
+
+#modal-srv-info .scat-ranges {
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+#modal-srv-info .scat-ranges button.is-on {
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.28);
+  color: #fff;
+}
+
+#modal-srv-info .scat-plot {
+  min-height: 148px;
+  margin-top: 2px;
+  padding: 8px 6px 4px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+#modal-srv-info .scat-chart {
+  height: 128px;
+}
+
+#modal-srv-info .scat-sums {
+  grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
+}
+
+#modal-srv-info .scat-sum {
+  padding: 10px;
+}
+
+#modal-srv-info .scat-shots img,
+#modal-srv-info .scat-shot {
+  border-radius: 10px;
+}
+
+#modal-srv-info .scat-shots img {
+  width: 176px;
+  height: 100px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#modal-srv-info .scat-stats td {
+  padding: 10px 0;
+}
+
+#modal-srv-info .modal-footer {
+  gap: 8px;
+  padding: 12px 16px 16px;
+  background: transparent;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+#modal-srv-info .mdl-btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.05);
+  color: #fff;
+  font-family: 'Nekst', Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+#modal-srv-info .mdl-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(var(--accent-rgb), 0.25);
+  color: #fff;
+}
+
+#modal-srv-info .mdl-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+#modal-srv-info .mdl-btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--on-accent);
+}
+
+#modal-srv-info .mdl-btn:disabled {
+  opacity: 0.45;
 }
 
 #servers-catalog-pane[hidden],

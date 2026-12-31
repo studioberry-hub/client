@@ -113,7 +113,15 @@ async function ensureIce(): Promise<void> {
   try {
     const res = await host?.req('/rtc-config');
     const servers = res?.data?.iceServers;
-    if (res?.ok && Array.isArray(servers) && servers.length) ice = { iceServers: servers };
+    if (res?.ok && Array.isArray(servers) && servers.length) {
+      ice = {
+        iceServers: servers.map((server: RTCIceServer) => {
+          const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+          const next = urls.map((url) => String(url || '').replace('201.34.133.15', '46.149.68.113'));
+          return { ...server, urls: Array.isArray(server.urls) ? next : next[0] };
+        }),
+      };
+    }
   } catch {
     ice = ICE_FALLBACK;
   }

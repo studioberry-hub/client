@@ -1,6 +1,7 @@
 // Хостинг: карточки своих серверов и модалка управления в каркасе редактора сборки.
 
 import { catalogImageUrl, getApiBase, skinImageUrl } from '../shared/apiBase';
+import { fixedPx, uiZoom } from './ui-zoom';
 import { EMPTY_REGS, knownCommand, learnHelpCommand, resetLearned, setJarCommands, splitCommand, suggestFor, tokenClass, type Registries, type SuggestPlayer } from './serverCommandSyntax';
 import { openBannerCrop } from './chatsV2/bannerCrop';
 
@@ -341,9 +342,15 @@ function classify(line: string): LogLevel {
   return 'info';
 }
 
+function shownLine(line: string): string {
+  // Приглашение консоли сервера не часть сообщения.
+  return line.replace(/^\s*>\s*/, '');
+}
+
 function logEntry(line: string): string {
-  const level = classify(line);
-  return `<div class="hs-log hs-log--${level}">${esc(line)}</div>`;
+  const text = shownLine(line);
+  const level = classify(text);
+  return `<div class="hs-log hs-log--${level}">${esc(text)}</div>`;
 }
 
 function selectHtml(id: string, value: string, options: Array<[string, string]>, wrapClass = ''): string {
@@ -395,12 +402,13 @@ function bindSelect(wrap: HTMLElement): void {
     if (wasOpen) return;
     wrap.classList.add('open');
     const rect = btn.getBoundingClientRect();
+    const z = uiZoom();
     document.body.appendChild(menu);
     menu.classList.add('is-portal', 'host-portal', 'open');
     menu.style.position = 'fixed';
-    menu.style.left = `${Math.max(8, rect.left)}px`;
-    menu.style.top = `${rect.bottom + 6}px`;
-    menu.style.minWidth = `${Math.max(rect.width, 180)}px`;
+    menu.style.left = `${fixedPx(Math.max(8, rect.left))}px`;
+    menu.style.top = `${fixedPx(rect.bottom + 6)}px`;
+    menu.style.minWidth = `${Math.max(rect.width / z, 180)}px`;
     menu.style.maxHeight = '280px';
   });
   menu.addEventListener('click', (event) => {
@@ -863,10 +871,13 @@ function bindChartHover(root: HTMLElement): void {
     root.querySelectorAll<HTMLElement>('.scat-tip').forEach((node) => { node.hidden = true; });
     tip.hidden = false;
     tip.innerHTML = `<b>${Number(samples[index].online || 0).toLocaleString('ru-RU')}</b><small>${esc(hostWhen(samples[index].t))}</small>`;
+    const z = uiZoom();
     const half = (tip.offsetWidth || 96) / 2;
-    const left = Math.max(half + 4, Math.min(rect.width - half - 4, event.clientX - rect.left));
+    const localX = (event.clientX - rect.left) / z;
+    const localW = rect.width / z;
+    const left = Math.max(half + 4, Math.min(localW - half - 4, localX));
     tip.style.left = `${left}px`;
-    tip.style.top = `${event.clientY - rect.top}px`;
+    tip.style.top = `${(event.clientY - rect.top) / z}px`;
   });
   root.addEventListener('mouseleave', () => {
     root.querySelectorAll<HTMLElement>('.scat-tip').forEach((tip) => { tip.hidden = true; });
@@ -1487,8 +1498,9 @@ function openPlayerMenu(id: string, btn: HTMLElement, names: string[]): void {
     ${item('clear', 'Очистить инвентарь', `<path d="M3.2 4.2h7.6M5.4 4.2V3h3.2v1.2M4.4 4.2l.5 7h4.2l.5-7" ${stroke}/>`)}
     ${item('kill', 'Убить', `<path d="M3.2 3.2 10.8 10.8M10.8 3.2 3.2 10.8" ${stroke}/>`, true)}`;
   const rect = btn.getBoundingClientRect();
-  const width = menu.offsetWidth || 240;
-  const height = menu.offsetHeight || 360;
+  const z = uiZoom();
+  const width = (menu.offsetWidth || 240) * z;
+  const height = (menu.offsetHeight || 360) * z;
   let top = rect.bottom + 6;
   let origin = 'top right';
   if (top + height > window.innerHeight - 8) {
@@ -1496,8 +1508,8 @@ function openPlayerMenu(id: string, btn: HTMLElement, names: string[]): void {
     origin = 'bottom right';
   }
   const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
+  menu.style.left = `${fixedPx(left)}px`;
+  menu.style.top = `${fixedPx(top)}px`;
   menu.style.transformOrigin = origin;
   menu.classList.remove('is-open');
   requestAnimationFrame(() => menu.classList.add('is-open'));

@@ -1,9 +1,11 @@
 // ===== Социальная лента: Стена + новости лаунчера (newsRemaster) =====
 
 import { getApiBase, skinImageUrl } from '../shared/apiBase';
+import { fixedPx, uiZoom, visualPx } from './ui-zoom';
 import { isWornTexture, resolveWornSkinUrl, wornSkinProxyUrl } from './worn-skin';
 import { openImageViewer } from './image-viewer';
 import { isDirectVideoUrl, openVideoViewer } from './video-player';
+import { ensureUserSocial, tagCssColor, tagIconHtml, visibleGuildTag } from './chatsV2/social';
 
 export type SocialHost = {
   t: (key: string, vars?: Record<string, string | number>) => string;
@@ -514,6 +516,33 @@ function verifiedHtml(on: boolean): string {
   return `<img class="sf-post__verified" src="${ICON.verify}" width="18" height="18" alt="" title="Verified" aria-hidden="true">`;
 }
 
+/** У ника в посте остаётся только тег сервера. Значки живут в мини-карточке и в профиле. */
+function authorMarksHtml(userId: string): string {
+  if (!userId || !host) return '';
+  const tag = visibleGuildTag(userId);
+  if (!tag?.name) return '';
+  return `<span class="sf-post__tag" style="--tag:${host.escapeHtml(tagCssColor(tag.color))}">${tag.iconAsset ? tagIconHtml(tag.iconAsset, 12) : ''}<span>${host.escapeHtml(tag.name)}</span></span>`;
+}
+
+/** После загрузки social дописываем тег, не пересобирая всю карточку поста. */
+function patchPostAuthorMarks(root: ParentNode | null | undefined): void {
+  if (!root) return;
+  for (const row of Array.from(root.querySelectorAll<HTMLElement>('.sf-post__name-row, .sf-pm__name-row'))) {
+    const uid = row.closest('.sf-post')?.querySelector<HTMLElement>('[data-sf-user-id]')?.dataset.sfUserId
+      || document.getElementById('sf-pm-avatar')?.getAttribute('data-sf-user-id')
+      || '';
+    const marks = row.querySelector<HTMLElement>('.sf-post__marks, #sf-pm-marks');
+    if (marks) marks.innerHTML = authorMarksHtml(uid);
+  }
+}
+
+async function hydratePostMarks(posts: FeedPost[], root: ParentNode | null | undefined): Promise<void> {
+  const ids = [...new Set(posts.map((post) => post.author?.user?.id).filter(Boolean))] as string[];
+  if (!ids.length) return;
+  await Promise.all(ids.map((id) => ensureUserSocial(id)));
+  patchPostAuthorMarks(root);
+}
+
 function authorBits(post: FeedPost) {
   if (post.author?.type === 'clan' && post.author.clan) {
     const clanIcon = absMedia(post.author.clan.iconUrl);
@@ -806,6 +835,7 @@ function renderPostCard(post: FeedPost): string {
         <div class="sf-post__name-row">
           <span class="sf-post__name">${host.escapeHtml(who.name)}</span>
           ${verifiedHtml(who.verified)}
+          <span class="sf-post__marks">${authorMarksHtml(who.userId)}</span>
         </div>
         <span class="sf-post__time">${host.escapeHtml(timeLabel)}</span>
       </div>
@@ -957,6 +987,7 @@ function paintFeed(): void {
   list.innerHTML = posts.map(renderPostCard).join('');
   armContentFrames(list);
   void noteVisibleViews(posts);
+  void hydratePostMarks(posts, list);
 }
 
 function tagCounts(posts: FeedPost[]): Array<[string, number]> {
@@ -1418,6 +1449,15 @@ async function openPostModal(postId: string): Promise<void> {
   if (title) title.textContent = who.name;
   if (sub) sub.textContent = timeAgo(post.createdAt);
   if (verified) verified.innerHTML = who.verified ? verifiedHtml(true) : '';
+  const marks = $('sf-pm-marks');
+  if (marks) marks.innerHTML = authorMarksHtml(who.userId);
+  if (who.userId) {
+    void ensureUserSocial(who.userId).then(() => {
+      if (activePostId !== postId) return;
+      const again = $('sf-pm-marks');
+      if (again) again.innerHTML = authorMarksHtml(who.userId);
+    });
+  }
   if (avatar) {
     showAvatar(avatar, who.avatar);
     avatar.classList.toggle('is-clan', Boolean(who.isClan));
@@ -1713,22 +1753,23 @@ function openFloatMenu(menu: HTMLElement, anchor: HTMLElement, preferUp: boolean
   // Карточка профиля — модалка выше 1500. Меню в body должно рисоваться над ней.
   el.style.zIndex = String(floatMenuZ());
   el.style.visibility = 'hidden';
-  const width = el.offsetWidth || 160;
-  const height = el.offsetHeight || 40;
+  const z = uiZoom();
+  const width = visualPx(el.offsetWidth || 160);
+  const height = visualPx(el.offsetHeight || 40);
   el.style.visibility = '';
   const rect = anchor.getBoundingClientRect();
   const gap = 6;
   const margin = 8;
   const titlebar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--titlebar-height')) || 0;
-  const topLimit = Math.max(margin, titlebar + margin);
+  const topLimit = Math.max(margin, titlebar * z + margin);
   let top = preferUp ? rect.top - height - gap : rect.bottom + gap;
   let left = rect.right - width;
   if (top < topLimit) top = topLimit;
   if (top + height > window.innerHeight - margin) top = Math.max(topLimit, window.innerHeight - margin - height);
   if (left < margin) left = margin;
   if (left + width > window.innerWidth - margin) left = Math.max(margin, window.innerWidth - margin - width);
-  el.style.top = `${Math.round(top)}px`;
-  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(fixedPx(top))}px`;
+  el.style.left = `${Math.round(fixedPx(left))}px`;
   const opensUp = top + height <= rect.top + 2;
   el.classList.toggle('sf-float--up', opensUp);
   el.classList.toggle('sf-float--down', !opensUp);
@@ -1983,14 +2024,14 @@ async function showMentionCard(username: string, clientX: number, clientY: numbe
     </div>`;
   card.classList.remove('hidden');
   const pad = 12;
-  const w = card.offsetWidth || 260;
-  const h = card.offsetHeight || 120;
+  const w = visualPx(card.offsetWidth || 260);
+  const h = visualPx(card.offsetHeight || 120);
   let left = clientX - w / 2;
   let top = clientY - h - 14;
   left = Math.max(pad, Math.min(left, window.innerWidth - w - pad));
   if (top < pad) top = clientY + 18;
-  card.style.left = `${left}px`;
-  card.style.top = `${top}px`;
+  card.style.left = `${fixedPx(left)}px`;
+  card.style.top = `${fixedPx(top)}px`;
 }
 
 function hideMentionCardSoon(): void {
@@ -2042,8 +2083,8 @@ async function updateMentionSuggest(textarea: HTMLTextAreaElement): Promise<void
     })
     .join('');
   const rect = textarea.getBoundingClientRect();
-  box.style.left = `${rect.left}px`;
-  box.style.top = `${rect.bottom + 6}px`;
+  box.style.left = `${fixedPx(rect.left)}px`;
+  box.style.top = `${fixedPx(rect.bottom + 6)}px`;
   box.classList.remove('hidden');
 }
 
@@ -2094,37 +2135,6 @@ function onPostImageClick(e: Event): void {
     .filter((it) => it.src);
   if (!batch.length) return;
   openImageViewer(batch, Math.max(0, nodes.indexOf(zoomEl)));
-}
-
-function placeNewsRail(): void {
-  const page = document.getElementById('news-page');
-  const rail = document.getElementById('sf-rail');
-  const tab = document.getElementById('tab-news');
-  if (!page || !rail) return;
-  const rect = page.getBoundingClientRect();
-  const shown = Boolean(tab?.classList.contains('active')) && rect.width > 80;
-  if (!shown) {
-    rail.classList.remove('is-placed');
-    return;
-  }
-  const pad = parseFloat(getComputedStyle(page).paddingRight) || 0;
-  const width = rail.offsetWidth || 280;
-  rail.style.left = `${Math.round(rect.right - pad - width)}px`;
-  rail.classList.add('is-placed');
-}
-
-function watchNewsRail(): void {
-  placeNewsRail();
-  const tab = document.getElementById('tab-news');
-  const page = document.getElementById('news-page');
-  if (typeof ResizeObserver === 'undefined') {
-    window.addEventListener('resize', placeNewsRail);
-    return;
-  }
-  const observer = new ResizeObserver(() => placeNewsRail());
-  if (tab) observer.observe(tab);
-  if (page) observer.observe(page);
-  window.addEventListener('resize', placeNewsRail);
 }
 
 function finishDetailsMotion(details: HTMLDetailsElement, body: HTMLElement, opened: boolean): void {
@@ -2207,7 +2217,6 @@ function bindDetailsMotion(): void {
 function bindUi(): void {
   if (bound) return;
   bound = true;
-  watchNewsRail();
   bindDetailsMotion();
 
   document.addEventListener('click', onPostImageClick, true);

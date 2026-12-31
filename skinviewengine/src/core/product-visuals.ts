@@ -145,8 +145,9 @@ export function tuneSkinMaterials(
 
   skin.traverse((obj) => {
     if (!(obj instanceof Mesh)) return;
-    // outer3d — отдельный клон с polygonOffset; не перетирать как inner
-    if (obj.name === "outer3d" || obj.name === "outer3dGroup") return;
+    // outer3d — отдельный клон с polygonOffset; не перетирать как inner.
+    // Шапка нового года сидит на кости головы, но карта у неё своя.
+    if (obj.name === "outer3d" || obj.name === "outer3dGroup" || obj.name === "ny-hat-mesh") return;
     const isOuter = obj.name === "outer";
     const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
 

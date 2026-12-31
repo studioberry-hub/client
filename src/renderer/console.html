@@ -1,6 +1,12 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
+  <script>
+    // Класс ставится до CSS: иначе macOS оставляет кнопки Windows и старые отступы.
+    if (navigator.platform === 'MacIntel' || /Mac OS X/.test(navigator.userAgent)) {
+      document.documentElement.classList.add('platform-darwin');
+    }
+  </script>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://uprojects.site https://mc-heads.net https://cdn.modrinth.com http: https:; font-src 'self'; script-src 'self' 'unsafe-inline'; media-src 'self' blob: https://live.lofiradio.ru https://air.radioart.com">

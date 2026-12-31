@@ -43,6 +43,17 @@ for (const job of jobs) {
     platform: 'browser',
     conditions: ['import'],
     logLevel: 'info',
+    plugins: [
+      {
+        name: 'skin-animations-106',
+        setup(build) {
+          // Анимации Mine3D 1.0.6 вместо файла, который лежит в пакете skinviewengine.
+          build.onResolve({ filter: /skin-animations\.js$/ }, () => ({
+            path: path.join(root, 'src/renderer/mine3d/skin-animations-106.ts'),
+          }));
+        },
+      },
+    ],
   });
   swapIn(target, tmp);
   console.log(`replaced ${job.out}`);

@@ -1,0 +1,30 @@
+{
+	"credit": "Made with Blockbench",
+	"texture": "head_creeper.png",
+	"textureSize": [64, 32],
+	"models": [
+		{
+			"part": "head",
+			"id": "head",
+			"invertAxis": "xy",
+			"translate": [0, 0, 0],
+			"boxes": [
+				{"coordinates": [-4, 0, -4, 8, 8, 8], "textureOffset": [0, 0]}
+			],
+			"submodels": [
+				{
+					"id": "hat",
+					"invertAxis": "xy",
+					"translate": [-0.5, -1.75, 3.5],
+					"rotate": [-5, 0, -5],
+					"boxes": [
+						{"coordinates": [5, 11.75, -4.5, 3, 3, 3], "textureOffset": [11, 20]},
+						{"coordinates": [-5, 7.75, -7.5, 10, 3, 9], "textureOffset": [0, 20]},
+						{"coordinates": [-4, 10.75, -6.5, 8, 3, 7], "textureOffset": [34, 10]},
+						{"coordinates": [-2, 12.75, -5.5, 7, 3, 5], "textureOffset": [34, 12]}
+					]
+				}
+			]
+		}
+	]
+}

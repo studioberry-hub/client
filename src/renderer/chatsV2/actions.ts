@@ -6,6 +6,7 @@ import {
   createBuildShareLink,
   inviteLanFriends,
   openMyLanWorld,
+  refreshLanHost,
   openSharedBuild,
   openSharedCard,
   pickCatalogShare,
@@ -68,8 +69,12 @@ import {
   toggleDeafen,
   toggleMute,
   userVolume,
+  startScreenShare,
+  stopScreenShare,
+  retuneLiveScreen,
   vcJoin,
   vcLeave,
+  watchScreen,
 } from './rtc';
 import { bindChannelDrag } from './channelDrag';
 import { closeMenu, confirmDialog, openEmojiPicker, openMenu, openModal, promptDialog, QUICK_REACTIONS, toast, type MenuItem } from './overlays';
@@ -77,6 +82,7 @@ import { openImageViewer } from '../image-viewer';
 import { openVideoViewer } from '../video-player';
 import { openStickerPicker } from './stickers';
 import { playGsSound } from './sounds';
+import { closeVoicePingPop, toggleVoicePingPop } from './voicePing';
 import { copyText, debounce, esc, sameId, syncRange } from './util';
 import {
   ack,
@@ -92,7 +98,9 @@ import {
   openFriends,
   openGroup,
   openInvites,
+  openPrime,
   openWorlds,
+  openTravel,
   openServer,
   openVoice,
   openVoiceRoom,
@@ -103,9 +111,15 @@ import {
   uploadAndSend,
   wsSend,
 } from './nav';
+import { onPrimeAct } from './views/prime';
 import { feedCtx, feedEl, flashMessage, scrollFeedBottom, updateJump } from './views/chat';
-import { closeUserPopout, openUserPopout } from './views/aside';
+import { closeChatPopouts, closeUserPopout, openServerPopout, openUserPopout, refreshServerPopout } from './views/aside';
+import { applyMyBoost, boostCollectEnabled, canSetUserBanner, configuredServerTag, ensureServerSocial, ensureUserSocial, hasPrimePlan, isOfficialRoom, refreshDiscover, releaseMyBoost, roomSiteId, setMyGuildTag, setUserBanner, socialServer, socialUser, tagIconHtml } from './social';
+import { openBannerCrop } from './bannerCrop';
+import { openScreenQualityMenu } from './screen';
 import { setDmHidden } from './views/sidebar';
+import { setPresence } from './ws';
+import type { PresenceStatus } from './types';
 import {
   audioSettingsModal,
   banDialog,
@@ -113,20 +127,22 @@ import {
   createServerModal,
   forwardModal,
   groupPickerModal,
+  transferGroupModal,
   inviteModal,
   joinServerModal,
   mutualModal,
   quickSwitcher,
   serverSettingsModal,
+  useServerTagModal,
 } from './views/modals';
 import type { Category, ConvKey, FriendsTab, Message, TextChannel, View, VoiceChannel } from './types';
 
 // ===== Домашняя вкладка помнит последнюю беседу =====
 
-let lastHome: View = { kind: 'friends', tab: 'online' };
+let lastHome: View = { kind: 'friends', tab: 'all' };
 
 export function rememberHome(v: View): void {
-  if (v.kind === 'friends' || v.kind === 'worlds' || v.kind === 'invites' || v.kind === 'dm' || v.kind === 'group') lastHome = v;
+  if (v.kind === 'friends' || v.kind === 'worlds' || v.kind === 'invites' || v.kind === 'dm' || v.kind === 'group' || v.kind === 'prime') lastHome = v;
 }
 
 function openHome(): void {
@@ -135,7 +151,8 @@ function openHome(): void {
   else if (v.kind === 'group' && roomById(v.roomId)) void openGroup(v.roomId);
   else if (v.kind === 'invites') openInvites();
   else if (v.kind === 'worlds') openWorlds();
-  else openFriends(v.kind === 'friends' ? v.tab : 'online');
+  else if (v.kind === 'prime') openPrime();
+  else openFriends(v.kind === 'friends' ? v.tab : 'all');
 }
 
 // ===== Композер =====
@@ -144,9 +161,27 @@ function composerEl(): HTMLTextAreaElement | null {
   return document.querySelector<HTMLTextAreaElement>('#cv2-root [data-input="composer"]');
 }
 
+/** Если лента была у низа, рост поля не должен прятать последние сообщения. */
+function keepFeedPinned(): void {
+  const feed = document.getElementById('cv2-feed');
+  if (feed?.dataset.stick === '1') feed.scrollTop = feed.scrollHeight;
+}
+
 export function autosize(ta: HTMLTextAreaElement): void {
+  // Пустое поле держит одну строку: перенос плейсхолдера не должен раздувать сегмент.
+  if (!ta.value) {
+    ta.style.height = '';
+    ta.style.overflowY = 'hidden';
+    keepFeedPinned();
+    return;
+  }
+  const max = Math.round(window.innerHeight * 0.5);
   ta.style.height = 'auto';
-  ta.style.height = `${Math.min(ta.scrollHeight, Math.round(window.innerHeight * 0.5))}px`;
+  const next = Math.min(ta.scrollHeight, max);
+  ta.style.height = `${next}px`;
+  // Пока текст помещается, полоса не нужна; после потолка поле прокручивается внутри.
+  ta.style.overflowY = ta.scrollHeight > max ? 'auto' : 'hidden';
+  keepFeedPinned();
 }
 
 function insertAtCaret(ta: HTMLTextAreaElement, text: string): void {
@@ -525,12 +560,78 @@ function notifyItems(current: NotifyLevel, set: (level: NotifyLevel) => void): M
   return [row('all', 'Все сообщения'), row('mentions', 'Только @упоминания'), row('none', 'Ничего')];
 }
 
+/** Пункт меню: настроенный тег сервера или подпись «Тег сервера» с общей иконкой. */
+function serverTagMenuItem(roomId: number): MenuItem {
+  const tag = configuredServerTag(roomSiteId(roomId));
+  if (tag) {
+    return {
+      label: tag.name,
+      icon: tagIconHtml(tag.iconAsset, 18),
+      cls: 'is-guild-tag',
+      style: `--tag:${tag.color}`,
+      onClick: () => void useServerTagModal(roomId),
+    };
+  }
+  return { label: 'Тег сервера', icon: menuIcon('tag'), onClick: () => void useServerTagModal(roomId) };
+}
+
+/** Буст Prime живёт в меню сервера: отдать свободный слот или забрать свой через месяц. */
+function serverBoostMenuItems(roomId: number): MenuItem[] {
+  if (!hasPrimePlan()) return [];
+  const siteId = roomSiteId(roomId);
+  if (!siteId) return [];
+  const social = (S.me.id != null ? socialUser(S.me.id) : null) || (S.me.key ? socialUser(S.me.key) : null);
+  const slots = social?.boostSlots || [];
+  const mine = slots.filter((slot) => slot.serverId === siteId);
+  const items: MenuItem[] = [];
+  if (slots.length < 2) {
+    items.push({
+      label: 'Отдать буст',
+      icon: IC.plus(18),
+      onClick: () => {
+        void applyMyBoost(siteId)
+          .then(() => toast('Буст отдан серверу', 'success'))
+          .catch((err) => toast(errText(err), 'error'));
+      },
+    });
+  }
+  for (const slot of mine) {
+    const ready = Date.now() >= Number(slot.movableAt || slot.appliedAt + 30 * 24 * 60 * 60 * 1000);
+    items.push({
+      label: ready ? 'Забрать буст' : 'Забрать буст можно через месяц',
+      icon: IC.plus(18),
+      onClick: () => {
+        if (!ready) {
+          toast('Буст можно забрать через месяц', 'error');
+          return;
+        }
+        void releaseMyBoost(siteId, slot.appliedAt)
+          .then(() => toast('Буст забран', 'success'))
+          .catch((err) => toast(errText(err), 'error'));
+      },
+    });
+  }
+  return items;
+}
+
+/** Сначала подтягиваем карточку сервера, чтобы в кнопке был актуальный тег. */
+async function openServerContextMenu(
+  roomId: number,
+  at: { x: number; y: number } | HTMLElement,
+  opts: { align?: 'start' | 'end'; side?: 'bottom' | 'right' | 'top' } = {},
+): Promise<void> {
+  await ensureServerSocial(roomSiteId(roomId));
+  openMenu(serverMenu(roomId), at, opts);
+}
+
 function serverMenu(roomId: number): MenuItem[] {
   const owner = isRoomOwner(roomId);
   const admin = canManage(roomId) || canManage(roomId, 'manage_roles') || canManage(roomId, 'ban_members');
   const siteId = roomById(roomId)?.site_id || '';
   const level = roomNotify(siteId);
   const items: MenuItem[] = [{ label: 'Пригласить на сервер', icon: IMG.addUser(18), onClick: () => inviteModal(roomId) }];
+  items.push(serverTagMenuItem(roomId));
+  items.push(...serverBoostMenuItems(roomId));
   if (admin) {
     items.push({ label: 'Настройки сервера', icon: menuIcon('settings'), onClick: () => serverSettingsModal(roomId) });
   }
@@ -554,7 +655,7 @@ function serverMenu(roomId: number): MenuItem[] {
     },
     {
       label: 'Параметры уведомлений',
-      icon: menuIcon('notifications'),
+      icon: menuIcon('notify-options'),
       hint: notifyHint(level),
       sub: notifyItems(level, (next) => {
         setRoomNotify(siteId, next);
@@ -618,6 +719,41 @@ document.addEventListener(
   },
   true,
 );
+
+function statusDot(status: PresenceStatus): string {
+  return `<span class="cv2-status-dot is-${status}"></span>`;
+}
+
+async function applyPresence(status: PresenceStatus): Promise<void> {
+  setPresence(status);
+  invalidate('sidebar', 'aside', 'rail');
+  try {
+    unwrap(await S.api.cloudSetPresence?.(status));
+  } catch (e) {
+    toast(errText(e), 'error');
+  }
+}
+
+function presenceMenu(anchor: HTMLElement): void {
+  const current = S.me.presence;
+  const items: MenuItem[] = [
+    { label: 'В сети', icon: statusDot('online'), onClick: () => void applyPresence('online') },
+    { label: 'Спит', icon: statusDot('busy'), onClick: () => void applyPresence('busy') },
+    {
+      label: 'Не беспокоить',
+      icon: statusDot('dnd'),
+      hint: 'Уведомления не приходят',
+      onClick: () => void applyPresence('dnd'),
+    },
+    {
+      label: 'Невидимый',
+      icon: statusDot('offline'),
+      hint: 'Для всех вы не в сети',
+      onClick: () => void applyPresence('offline'),
+    },
+  ];
+  openMenu(items, anchor, { side: 'top', align: 'start' });
+}
 
 async function deviceMenu(anchor: HTMLElement, kind: 'in' | 'out'): Promise<void> {
   if (devToggleOff) {
@@ -777,11 +913,19 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
     case 'open-home':
       return openHome();
     case 'open-friends':
-      return openFriends(S.view.kind === 'friends' ? S.view.tab : 'online');
+      return openFriends(S.view.kind === 'friends' ? S.view.tab : 'all');
     case 'open-invites':
       return openInvites();
     case 'open-worlds':
-      return openWorlds();
+      openWorlds();
+      void refreshLanHost();
+      return;
+    case 'open-prime':
+      openPrime();
+      return;
+    case 'prime-gift-open':
+      await onPrimeAct(act, el);
+      return;
     case 'world-join': {
       const world = worldByUser(num(el, 'uid'));
       if (!world?.serverHost) {
@@ -804,6 +948,7 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
           buildName: world.build,
           gameVersion: world.version,
           sessionId: world.sessionId || null,
+          shareId: world.shareId || null,
           from: { id: world.siteId, username: world.username },
         },
         { id: world.siteId, username: world.username },
@@ -837,6 +982,17 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
       return openChannel(num(el, 'room'), num(el, 'ch'));
     case 'open-voice':
       return openVoice(num(el, 'room'), num(el, 'vc'));
+    case 'open-voice-chat': {
+      e.stopPropagation();
+      const roomId = num(el, 'room');
+      const vcId = num(el, 'vc');
+      // Чат открываем без обязательного входа в голос: кнопка только показывает переписку канала.
+      await openVoice(roomId, vcId, false);
+      S.ui.voiceChatOpen = true;
+      invalidate('aside', 'header', 'feed', 'composer');
+      void loadHistory(`ch:${vcId}`).then(() => invalidate('feed'));
+      return;
+    }
     case 'open-voice-room':
       return openVoiceRoom(num(el, 'room'), num(el, 'vc'));
     case 'quick-switch':
@@ -845,6 +1001,112 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
       return joinServerModal();
     case 'create-server':
       return createServerModal();
+    case 'open-travel':
+      return openTravel();
+    case 'travel-open': {
+      const sid = el.dataset.sid || '';
+      const room = S.rooms.find((r) => String(r.site_id || r.id) === sid);
+      if (room) return openServer(room.id);
+      const server = socialServer(sid);
+      // Закрытый сервер чужому человеку не открываем: нужен инвайт.
+      if (server && server.public === false) {
+        toast('Этот сервер закрытый. Вступить можно только по приглашению.', 'error');
+        return;
+      }
+      try {
+        const joined = unwrap<{ room_id: number }>(await S.api.cloudJoinPublic?.(sid));
+        await loadLists();
+        invalidate('rail');
+        void refreshDiscover();
+        const roomId = Number(joined?.room_id) || S.rooms.find((r) => String(r.site_id || r.id) === sid)?.id;
+        if (roomId) await openServer(roomId);
+        toast('Вы присоединились к серверу', 'success');
+      } catch (error) {
+        toast(errText(error), 'error');
+      }
+      return;
+    }
+    case 'server-card': {
+      // Клик по тегу открывает поп-ап у чипа, а не модалку на весь экран.
+      e.preventDefault();
+      e.stopPropagation();
+      const sid = el.dataset.sid || '';
+      if (sid) openServerPopout(sid, el, { x: e.clientX, y: e.clientY });
+      return;
+    }
+    case 'server-open': {
+      closeChatPopouts();
+      const roomId = num(el, 'room');
+      if (roomId) return openServer(roomId);
+      return;
+    }
+    case 'server-join': {
+      const sid = el.dataset.sid || '';
+      const room = S.rooms.find((r) => String(r.site_id || r.id) === sid);
+      if (room) {
+        closeChatPopouts();
+        return openServer(room.id);
+      }
+      const server = socialServer(sid);
+      // Закрытый сервер чужому человеку не открываем: нужен инвайт.
+      if (server && server.public === false) {
+        toast('Этот сервер закрытый. Вступить можно только по приглашению.', 'error');
+        return;
+      }
+      try {
+        const joined = unwrap<{ room_id: number }>(await S.api.cloudJoinPublic?.(sid));
+        await loadLists();
+        invalidate('rail');
+        void refreshDiscover();
+        closeChatPopouts();
+        const roomId = Number(joined?.room_id) || S.rooms.find((r) => String(r.site_id || r.id) === sid)?.id;
+        if (roomId) await openServer(roomId);
+        toast('Вы присоединились к серверу', 'success');
+      } catch (error) {
+        toast(errText(error), 'error');
+      }
+      return;
+    }
+    case 'server-use-tag': {
+      const sid = el.dataset.sid || '';
+      if (!sid) return;
+      await ensureServerSocial(sid);
+      if (S.me.id != null) await ensureUserSocial(S.me.id, true);
+      const server = socialServer(sid);
+      const tag = configuredServerTag(sid) || (isOfficialRoom(sid) ? { name: 'UCLIENT' } : null);
+      const mySocial = S.me.id != null ? socialUser(S.me.id) || (S.me.key ? socialUser(S.me.key) : null) : null;
+      if (mySocial?.guildTag?.serverId === sid) {
+        toast('Тег уже используется', 'success');
+        refreshServerPopout();
+        return;
+      }
+      if (!tag?.name) {
+        toast('У сервера ещё не настроен короткий тег.', 'error');
+        return;
+      }
+      if (!boostCollectEnabled(server)) {
+        toast('На этом сервере выключен сбор бустов, поэтому тег сейчас недоступен.', 'error');
+        return;
+      }
+      if (!server?.tagUnlocked && !isOfficialRoom(sid)) {
+        toast('Тег откроется после буста сервера.', 'error');
+        return;
+      }
+      try {
+        await setMyGuildTag(sid);
+        toast('Тег сервера установлен', 'success');
+        invalidate('aside', 'main');
+        refreshServerPopout();
+      } catch (error) {
+        toast(errText(error), 'error');
+      }
+      return;
+    }
+    case 'pick-guild-tag': {
+      const roomId = S.view.kind === 'server' ? S.view.roomId : 0;
+      if (roomId) void useServerTagModal(roomId);
+      return;
+    }
     case 'about':
       document.getElementById('gs-msgr-holospeak-about-btn')?.click();
       return;
@@ -874,7 +1136,7 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
       return;
     }
     case 'server-menu':
-      openMenu(serverMenu(num(el, 'room')), el, { align: 'start' });
+      void openServerContextMenu(num(el, 'room'), el, { align: 'start' });
       return;
     case 'server-invite':
       e.stopPropagation();
@@ -944,7 +1206,11 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
     case 'group-add':
       return groupPickerModal({ mode: 'add', roomId: num(el, 'room') });
     case 'group-rename':
+      if (!isRoomOwner(num(el, 'room'))) return;
       return renameGroup(num(el, 'room'));
+    case 'group-avatar':
+      if (!isRoomOwner(num(el, 'room'))) return;
+      return pickGroupAvatar(num(el, 'room'));
     case 'group-call':
       return groupCall(num(el, 'room'));
 
@@ -963,7 +1229,7 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
     case 'vc-leave':
       return vcLeave();
     case 'vc-ping':
-      toast(V.pingMs == null ? 'Пинг ещё измеряется' : `Пинг: ${V.pingMs} мс`);
+      toggleVoicePingPop(el);
       return;
     case 'call-start':
       return callStart(num(el, 'peer'));
@@ -977,6 +1243,37 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
     }
     case 'call-decline':
       return callDecline();
+    case 'screen-start':
+      return startScreenShare();
+    case 'screen-stop':
+      return stopScreenShare();
+    case 'screen-quality': {
+      if (S.me.id != null) await ensureUserSocial(S.me.id, true).catch(() => null);
+      openScreenQualityMenu(el, () => {
+        void retuneLiveScreen().then(() => invalidate('voice', 'main'));
+      });
+      return;
+    }
+    case 'screen-watch':
+      return watchScreen(num(el, 'uid'));
+    case 'screen-unwatch':
+      return watchScreen(null);
+    case 'screen-fullscreen': {
+      const box = el.closest('.cv2-screen') as HTMLElement | null;
+      if (!box) return;
+      if (document.fullscreenElement) void document.exitFullscreen();
+      else void box.requestFullscreen?.();
+      return;
+    }
+    case 'toggle-voice-chat': {
+      S.ui.voiceChatOpen = !S.ui.voiceChatOpen;
+      const v = S.view;
+      if (S.ui.voiceChatOpen && v.kind === 'server' && v.voiceId) {
+        invalidate('aside', 'header', 'feed', 'composer');
+        void loadHistory(`ch:${v.voiceId}`).then(() => invalidate('feed'));
+      } else invalidate('aside', 'header');
+      return;
+    }
     case 'toggle-mute':
       return toggleMute();
     case 'toggle-deafen':
@@ -1008,9 +1305,42 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
       S.ui.asidePanel = null;
       invalidate('aside', 'header');
       return;
+    case 'presence-menu':
+      e.stopPropagation();
+      return presenceMenu(el);
     case 'user': {
       const uid = num(el, 'uid');
       if (uid) openUserPopout(uid, el, { x: e.clientX, y: e.clientY });
+      return;
+    }
+    case 'set-user-banner': {
+      const uid = num(el, 'uid');
+      if (!sameId(uid, S.me.id)) return;
+      // Перед отказом перечитываем карточку: снимок сайта ключуется UUID, а клик приходит с числовым id.
+      await ensureUserSocial(uid, true);
+      if (!canSetUserBanner(uid)) {
+        toast('Обложка карточки доступна с подпиской', 'error');
+        return;
+      }
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/png,image/jpeg,image/gif,image/webp';
+      input.addEventListener('change', () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        void openBannerCrop(file).then(async (cropped) => {
+          if (!cropped) return;
+          let bin = '';
+          for (let i = 0; i < cropped.bytes.length; i += 1) bin += String.fromCharCode(cropped.bytes[i]);
+          try {
+            await setUserBanner(`data:image/jpeg;base64,${btoa(bin)}`);
+            toast('Обложка сохранена', 'success');
+          } catch (error) {
+            toast(errText(error), 'error');
+          }
+        });
+      });
+      input.click();
       return;
     }
     case 'full-profile':
@@ -1100,6 +1430,8 @@ async function onAct(el: HTMLElement, e: MouseEvent): Promise<void> {
 
     // --- лента
     case 'jump':
+      // Выделение текста превью не должно уводить к исходному сообщению.
+      if (window.getSelection()?.toString()) return;
       if (mid) await jumpTo(mid);
       return;
     case 'jump-bottom':
@@ -1326,7 +1658,7 @@ function listedChannelMenu(roomId: number, kind: 'text' | 'voice', ch: TextChann
     items.push(
       joined
         ? { label: 'Отключиться', icon: IC.phoneOff(18), danger: true, onClick: () => void vcLeave() }
-        : { label: 'Подключиться', icon: IC.speaker(18), onClick: () => void openVoice(roomId, ch.id) },
+        : { label: 'Подключиться', icon: menuIcon('voice-join'), onClick: () => void openVoice(roomId, ch.id) },
     );
   } else {
     items.push({
@@ -1342,7 +1674,7 @@ function listedChannelMenu(roomId: number, kind: 'text' | 'voice', ch: TextChann
   items.push(
     {
       label: fav ? 'Убрать из избранного' : 'Добавить в избранное',
-      icon: IC.star(18),
+      icon: menuIcon('add-favorite'),
       onClick: () => {
         const on = toggleFavChannel(siteId);
         toast(on ? 'Канал в избранном' : 'Канал убран из избранного');
@@ -1373,12 +1705,12 @@ function listedChannelMenu(roomId: number, kind: 'text' | 'voice', ch: TextChann
     });
   }
   items.push(
-    { label: 'Копировать ссылку', icon: IC.link(18), onClick: () => void copyServerLink(roomId) },
+    { label: 'Копировать ссылку', icon: menuIcon('copy-link'), onClick: () => void copyServerLink(roomId) },
     'sep',
     { label: 'Заглушить канал', icon: VCI.soundOff(18), sub: muteChannelItems(siteId) },
     {
       label: 'Параметры уведомлений',
-      icon: IC.bell(18),
+      icon: menuIcon('notify-options'),
       hint: notifyHint(level, muted),
       sub: notifyItems(level, (next) => {
         setChannelNotify(siteId, next);
@@ -1393,7 +1725,7 @@ function listedChannelMenu(roomId: number, kind: 'text' | 'voice', ch: TextChann
       'sep',
       {
         label: 'Настроить канал',
-        icon: IC.gear(18),
+        icon: menuIcon('channel-settings'),
         onClick: () => channelModal(kind === 'voice' ? { kind: 'voice', roomId, ch: ch as VoiceChannel } : { kind: 'text', roomId, ch: ch as TextChannel }),
       },
       {
@@ -1424,7 +1756,7 @@ function onContext(e: MouseEvent): void {
   e.preventDefault();
   const at = { x: e.clientX, y: e.clientY };
   if (el.dataset.railId) {
-    openMenu(serverMenu(Number(el.dataset.railId)), at);
+    void openServerContextMenu(Number(el.dataset.railId), at);
     return;
   }
   const kind = el.dataset.ctx;
@@ -1469,10 +1801,17 @@ function onContext(e: MouseEvent): void {
     openMenu(
       [
         { label: 'Отметить как прочитанное', icon: IC.check(16), onClick: () => markServerRead(gid) },
-        { label: 'Изменить название', icon: IMG.edit(16), onClick: () => void renameGroup(gid) },
-        ...(owner ? [{ label: 'Добавить друзей', icon: IMG.addUser(16), onClick: () => groupPickerModal({ mode: 'add', roomId: gid }) }] : []),
+        { label: 'Добавить друзей', icon: IMG.addUser(16), onClick: () => groupPickerModal({ mode: 'add', roomId: gid }) },
+        ...(owner
+          ? [
+              { label: 'Изменить название', icon: IMG.edit(16), onClick: () => void renameGroup(gid) },
+              { label: 'Сменить аватар', icon: IMG.edit(16), onClick: () => pickGroupAvatar(gid) },
+              { label: 'Передать группу', icon: IMG.addUser(16), onClick: () => transferGroupModal(gid) },
+            ]
+          : []),
         'sep',
         { label: 'Покинуть группу', icon: IC.logout(16), danger: true, onClick: () => void leaveServer(gid) },
+        ...(owner ? [{ label: 'Удалить группу', icon: IC.logout(16), danger: true, onClick: () => void deleteGroup(gid) }] : []),
       ],
       at,
     );
@@ -1519,13 +1858,57 @@ function onContext(e: MouseEvent): void {
 }
 
 async function renameGroup(roomId: number): Promise<void> {
+  if (!isRoomOwner(roomId)) return;
   const r = roomById(roomId);
-  const name = await promptDialog('Название группы', 'Название', r?.custom_name ? r.name : '', { placeholder: r?.name, max: 60, sub: 'Оставьте пустым, чтобы показывать имена участников.' });
+  const name = await promptDialog('Название группы', 'Название', r?.name || '', { placeholder: r?.name, max: 60 });
   if (name == null) return;
+  const title = name.trim();
+  if (!title) {
+    toast('Укажите название группы', 'error');
+    return;
+  }
   try {
-    unwrap(await S.api.cloudGroupRename?.(roomId, name));
+    unwrap(await S.api.cloudGroupRename?.(roomId, title));
     await loadLists();
     invalidate('sidebar', 'main', 'rail');
+  } catch (err) {
+    toast(errText(err), 'error');
+  }
+}
+
+function pickGroupAvatar(roomId: number): void {
+  if (!isRoomOwner(roomId)) return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    void (async () => {
+      try {
+        unwrap(await S.api.cloudUploadRoomAvatar?.(roomId, new Uint8Array(await file.arrayBuffer()), file.name));
+        await loadLists();
+        invalidate('sidebar', 'main', 'rail');
+        toast('Аватар группы обновлён', 'success');
+      } catch (err) {
+        toast(errText(err), 'error');
+      }
+    })();
+  });
+  input.click();
+}
+
+async function deleteGroup(roomId: number): Promise<void> {
+  if (!isRoomOwner(roomId)) return;
+  const name = esc(roomById(roomId)?.name || 'группу');
+  const ok = await confirmDialog(`Удалить «${name}»`, 'Группа пропадёт у всех участников. Сообщения удалятся.', 'Удалить группу');
+  if (!ok) return;
+  try {
+    unwrap(await S.api.cloudDeleteRoom?.(roomId));
+    await loadLists();
+    const v = S.view;
+    if (v.kind === 'group' && v.roomId === roomId) openFriends();
+    invalidate('rail', 'sidebar', 'main', 'badge');
   } catch (err) {
     toast(errText(err), 'error');
   }
@@ -1724,6 +2107,7 @@ async function toggleVoice(btn: HTMLElement): Promise<void> {
     const rec = new MediaRecorder(stream);
     voiceRec = rec;
     box?.classList.add('is-recording');
+    box?.querySelector<HTMLElement>('.cv2-composer__rec')?.removeAttribute('hidden');
     btn.classList.add('is-on');
     rec.ondataavailable = (ev) => {
       if (ev.data.size) chunks.push(ev.data);
@@ -1732,6 +2116,7 @@ async function toggleVoice(btn: HTMLElement): Promise<void> {
       stream.getTracks().forEach((t) => t.stop());
       voiceRec = null;
       box?.classList.remove('is-recording');
+      box?.querySelector<HTMLElement>('.cv2-composer__rec')?.setAttribute('hidden', '');
       btn.classList.remove('is-on');
       const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
       if (blob.size < 800) {
@@ -1745,6 +2130,7 @@ async function toggleVoice(btn: HTMLElement): Promise<void> {
   } catch {
     voiceRec = null;
     box?.classList.remove('is-recording');
+    box?.querySelector<HTMLElement>('.cv2-composer__rec')?.setAttribute('hidden', '');
     toast('Нет доступа к микрофону', 'error');
   }
 }
@@ -1864,6 +2250,19 @@ function openWorldInviteModal(): void {
 }
 
 export function bindActions(root: HTMLElement): void {
+  // Бегунок показываем только пока курсор внутри сегмента: :hover на псевдоэлементе в WebView срабатывает не всегда.
+  const scrollHost = (node: EventTarget | null) =>
+    (node as HTMLElement | null)?.closest?.('.cv2-side, .cv2-aside, .cv2-main, .cv2-page, .cv2-popout, .cv2-menu') as HTMLElement | null;
+  root.addEventListener('mouseover', (e) => {
+    const host = scrollHost(e.target);
+    root.querySelectorAll('.is-scroll-hot').forEach((n) => {
+      if (n !== host) n.classList.remove('is-scroll-hot');
+    });
+    host?.classList.add('is-scroll-hot');
+  });
+  root.addEventListener('mouseleave', () => {
+    root.querySelectorAll('.is-scroll-hot').forEach((n) => n.classList.remove('is-scroll-hot'));
+  });
   const onClick = (e: MouseEvent) => {
     const t = e.target as HTMLElement;
     if (!t.closest('.cv2-plus')) closePlusMenus();
@@ -1941,11 +2340,14 @@ export function bindActions(root: HTMLElement): void {
     (e) => {
       const el = e.target as HTMLElement;
       if (el.id !== 'cv2-feed') return;
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      el.dataset.stick = nearBottom ? '1' : '0';
+      if (el.dataset.pinning !== '1') {
+        const near = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        el.dataset.stick = near ? '1' : '0';
+        el.classList.toggle('is-stick', near);
+      }
       if (el.scrollTop < 400) void loadOlder();
       updateJump(el);
-      closeUserPopout();
+      closeChatPopouts();
     },
     true,
   );
@@ -1962,6 +2364,14 @@ export function bindActions(root: HTMLElement): void {
     const t = e.target as HTMLElement;
     const typing = t.closest('input, textarea, select, [contenteditable]');
     if (e.key === 'Escape' && !typing) {
+      if (document.querySelector('.cv2-vping')) {
+        closeVoicePingPop();
+        return;
+      }
+      if (document.querySelector('.cv2-popout')) {
+        closeChatPopouts();
+        return;
+      }
       if (S.ui.asidePanel) {
         S.ui.asidePanel = null;
         invalidate('aside', 'header');

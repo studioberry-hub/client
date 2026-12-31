@@ -76,6 +76,7 @@ import {
   type SkinAnimation,
 } from "./skin-animations.js";
 import { bodyWorldPosition, feetWorldPosition, PixelParticles } from "./pixel-particles.js";
+import { WinterFx } from "./winter-fx.js";
 import {
   configureProductRenderer,
   createFloorAndContactShadow,
@@ -218,6 +219,8 @@ export class SkinViewEngine {
   private _savedEnvIntensity: number | null = null;
   /** Tone mapping до flat UI (ACES ломает совпадение с CSS) */
   private _savedToneMapping: ToneMapping | null = null;
+  /** Цвет плоского UI-фона; null — обычная студийная сцена */
+  private _uiFlatHex: number | null = null;
   private _presentation: PresentationMode = "full";
   /** Кроссфейд между анимациями */
   private _blendFrom: PoseSnapshot | null = null;
@@ -269,6 +272,8 @@ export class SkinViewEngine {
   private readonly _orbitOffset = new Vector3();
   private readonly _orbitSpherical = new Spherical();
   private readonly _particles = new PixelParticles();
+  /** Снег и шапка новогоднего режима. Пока режим выключен, группа скрыта. */
+  private readonly _winter = new WinterFx();
   /** Клик по модели: запомнить попадание и точку, чтобы отличить от вращения */
   private _nudgePointerId: number | null = null;
   private _nudgePointerHit = false;
@@ -379,6 +384,8 @@ export class SkinViewEngine {
     this.playerWrapper.add(this.playerObject);
     this.scene.add(this.playerWrapper);
     this.scene.add(this._particles.group);
+    this._winter.attachHead(this.playerObject.skin.head);
+    this.scene.add(this._winter.snow);
 
     // ===== Орбита камеры =====
     this.controls = new OrbitControls(this.camera, this.canvas);
@@ -668,11 +675,11 @@ export class SkinViewEngine {
 
   /**
    * Фон под UI-модалку: точный CSS-цвет панели.
-   * Без ACES (иначе midtones уезжают) и без transparent (OutputPass даёт чёрный).
-   * PostFX/SMAA остаются — _transparent не трогаем.
+   * Без ACES, иначе midtones уезжают. PostFX оставляем: без него между вокселями второго слоя видны швы.
    */
   setUiFlatBackground(hex: number | null): void {
     if (hex == null) {
+      this._uiFlatHex = null;
       if (this._savedEnvIntensity != null) {
         this.scene.environmentIntensity = this._savedEnvIntensity;
         this._savedEnvIntensity = null;
@@ -691,14 +698,8 @@ export class SkinViewEngine {
     if (firstEnter) {
       this._savedToneMapping = this.renderer.toneMapping;
     }
-    // Без ACES цвет 1:1 с --bg-base модалки
-    this.renderer.toneMapping = NoToneMapping;
-    this.scene.background = new Color(hex);
-    this.renderer.setClearColor(hex, 1);
-    this._floor.visible = false;
-    this._ground.visible = false;
-    this._contactShadow.visible = false;
-    this._atmosphere.setVisible(false);
+    this._uiFlatHex = hex;
+    this._applyUiFlatBackground();
     if (this._savedEnvIntensity == null) {
       this._savedEnvIntensity = this.scene.environmentIntensity;
     }
@@ -711,8 +712,21 @@ export class SkinViewEngine {
         shadowIntensity: 0.2,
         shadowRadius: 12,
       });
-      this._postFx?.setBloomStrength(0.05);
+      this._postFx?.setBloomStrength(0);
     }
+  }
+
+  /** Держит непрозрачный цвет модалки: пол, атмосфера и bloom сюда не возвращаются. */
+  private _applyUiFlatBackground(): void {
+    if (this._uiFlatHex == null) return;
+    // Без ACES цвет 1:1 с фоном модалки
+    this.renderer.toneMapping = NoToneMapping;
+    this.scene.background = new Color(this._uiFlatHex);
+    this.renderer.setClearColor(this._uiFlatHex, 1);
+    this._floor.visible = false;
+    this._ground.visible = false;
+    this._contactShadow.visible = false;
+    this._atmosphere.setVisible(false);
   }
 
   get presentationMode(): PresentationMode {
@@ -917,6 +931,21 @@ export class SkinViewEngine {
       cursorFollow: this._cursorFollow,
       options: this.getDebugOptions(),
     };
+  }
+
+  /** Снег в объёме сцены. Выключенные анимации интерфейса глушит вызывающий код. */
+  setWinterSnow(enabled: boolean): void {
+    this._winter.setSnow(enabled);
+  }
+
+  /** Шапка на голове. Скрывается вместе с новогодним режимом. */
+  setWinterHat(enabled: boolean): void {
+    this._winter.setHat(enabled);
+  }
+
+  /** Модель и текстура шапки из каталога клиента, не из папки загрузок. */
+  loadWinterHat(modelUrl: string, textureUrl: string): void {
+    this._winter.loadPackHat(modelUrl, textureUrl);
   }
 
   /** Поворот модели вокруг Y (рад); π — вид со спины для превью плаща */
@@ -1239,6 +1268,7 @@ export class SkinViewEngine {
     this._nudgeUnbind = null;
     this._disposeDebugOverlays();
     this._particles.dispose();
+    this._winter.dispose();
     this._atmosphere.dispose();
     this._postFx?.dispose();
     this._postFx = null;
@@ -1401,6 +1431,7 @@ export class SkinViewEngine {
     if (!this._debugEnabled || this._debugOpts.particles) {
       this._particles.update(deltaTime);
     }
+    this._winter.update(deltaTime);
     this.controls.update();
     if (this._hitboxHelper) this._hitboxHelper.update();
     for (const h of this._partHitboxHelpers) h.update();
@@ -1709,7 +1740,9 @@ export class SkinViewEngine {
    */
   private _renderFrame(): void {
     const postFxAllowed = !this._debugEnabled || this._debugOpts.postFx;
+    // Модалка непрозрачная: PostFX сглаживает стыки вокселей и не дырявит фон.
     const usePost = !!this._postFx && !this._transparent && postFxAllowed;
+    if (this._uiFlatHex != null) this._applyUiFlatBackground();
     if (usePost) {
       this._postFx!.render();
       return;
@@ -1768,7 +1801,7 @@ export class SkinViewEngine {
   private _setSkinEmissive(intensity: number): void {
     this.playerObject.skin.traverse((obj: Object3D) => {
       const mesh = obj as Mesh;
-      if (!mesh.isMesh) return;
+      if (!mesh.isMesh || mesh.name === "ny-hat-mesh") return;
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const mat of mats) {
         if (mat instanceof MeshStandardMaterial) {
@@ -1788,6 +1821,7 @@ export class SkinViewEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(safeWidth, safeHeight, false);
     this._postFx?.setSize(safeWidth, safeHeight);
+    this._applyUiFlatBackground();
   }
 
   /** Дистанция камеры — формула skin3d adjustCameraDistance */

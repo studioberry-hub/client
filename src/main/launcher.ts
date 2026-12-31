@@ -1,6 +1,7 @@
 import type { Config } from 'eml-lib';
 import { app, BrowserWindow, ipcMain, dialog, nativeImage, clipboard, shell } from 'electron';
 import * as http from 'http';
+import * as https from 'https';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
@@ -19,14 +20,16 @@ import {
   armDownloads,
   cancelActiveDownloads,
   isDownloadCancelled,
+  pauseActiveDownloads,
+  resumeActiveDownloads,
 } from './modrinthDownload';
-import { inspectLocalModpack } from './importModpack';
+import { forgeCdnUrl, inspectLocalModpack, resolveCurseFileViaCatalog } from './importModpack';
 import {
   collectInstalledProjectIds,
   installModWithDependencies,
   type ModInstallOptions,
 } from './modDependencies';
-import { skinImageUrl, skinProfileUrl, getApiBase, catalogImageUrl } from '../shared/apiBase';
+import { skinImageUrl, skinProfileUrl, getApiBase, catalogImageUrl, catalogCfFileUrl, isCurseForgeProjectId } from '../shared/apiBase';
 import { loadLiveServerCatalog, loadServerDetail, loadServerHistory } from './server-catalog';
 import {
   clearRunningGameMarker,
@@ -38,6 +41,7 @@ import {
   saveRunningGameMarker,
   startAdoptedGameWatch,
   stopAdoptedGameWatch,
+  stopJavaForBuild,
   type DetectedGame,
 } from './game-process';
 
@@ -74,6 +78,8 @@ export function addProgressSink(sink: ProgressSink): void {
 
 let launcherInstance: any = null;
 let launchInProgress = false;
+/** Остановка с кнопки сборки: следующий close/crash от kill не показываем как вылет. */
+let userStoppedGame = false;
 /** buildId текущего/усыновлённого MC — для маркера и launch_close */
 let activeGameBuildId: string | null = null;
 let discordClient: any = null;
@@ -154,10 +160,21 @@ function initDiscordRPC(): Promise<void> {
   return discordConnectPromise;
 }
 
+function dropDiscordClient(): void {
+  const client = discordClient;
+  discordClient = null;
+  discordConnectPromise = null;
+  // destroy() пишет в сокет и на мёртвом канале снова даёт EPIPE. Закрываем сокет молча.
+  try { client?.transport?.socket?.destroy(); } catch { /* канал уже закрыт */ }
+}
+
 async function connectDiscordRPC(): Promise<void> {
   if (discordClient) return;
   try {
     discordClient = new (rpcLib().Client)({ transport: 'ipc' });
+    discordClient.on('error', () => {
+      /* ошибка IPC не должна становиться необработанным исключением */
+    });
     discordClient.on('ready', () => {
       console.log('Discord RPC connected');
       sendDiscordPresence();
@@ -169,8 +186,7 @@ async function connectDiscordRPC(): Promise<void> {
     await discordClient.login({ clientId: DISCORD_CLIENT_ID });
   } catch (err) {
     console.log('Discord RPC connection failed:', err);
-    discordClient = null;
-    discordConnectPromise = null;
+    dropDiscordClient();
   }
 }
 
@@ -233,9 +249,13 @@ function sendDiscordPresence(): void {
   } else {
     presence.state = rpcText.screens[currentUiScreen] || rpcText.screens.home;
   }
-  discordClient.setActivity(presence, process.pid)
-    .then(() => console.log('Discord presence set'))
-    .catch((e: any) => console.log('Discord setActivity error:', e));
+  try {
+    await discordClient.setActivity(presence, process.pid);
+    console.log('Discord presence set');
+  } catch (e) {
+    console.log('Discord setActivity error:', e);
+    dropDiscordClient();
+  }
   })();
 }
 
@@ -320,6 +340,72 @@ const MAVEN_PROXY_HOSTS = new Set([
   'repo.spongepowered.org',
 ]);
 
+/** piston-meta и launchermeta отдают один и тот же манифест. Если один оборвался, берём другой. */
+function mojangMirrorUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return '';
+  }
+  if (url.protocol !== 'https:') return '';
+  if (url.hostname === 'piston-meta.mojang.com') return `https://launchermeta.mojang.com${url.pathname}${url.search}`;
+  if (url.hostname === 'launchermeta.mojang.com') return `https://piston-meta.mojang.com${url.pathname}${url.search}`;
+  return '';
+}
+
+function nodeHttpsResponse(url: string, redirects = 0): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      headers: { 'User-Agent': 'Undefined-Client', Accept: '*/*' },
+      timeout: 20000,
+      ecdhCurve: 'prime256v1:X25519',
+    } as https.RequestOptions, (res) => {
+      const code = res.statusCode || 0;
+      const location = res.headers.location;
+      if (code >= 300 && code < 400 && location && redirects < 4) {
+        res.resume();
+        resolve(nodeHttpsResponse(new URL(location, url).href, redirects + 1));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (typeof value === 'string') headers.set(key, value);
+          else if (Array.isArray(value)) headers.set(key, value.join(', '));
+        }
+        resolve(new Response(Buffer.concat(chunks), { status: code, headers }));
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+  });
+}
+
+async function fetchDirectWithMirror(orig: typeof fetch, href: string, init?: RequestInit): Promise<Response> {
+  // undici обрывает ClientHello. Если fetch упал, берём обычный HTTPS.
+  const once = async (url: string) => {
+    try {
+      return await orig(url, init);
+    } catch (err) {
+      if (init?.signal?.aborted) throw err;
+      return nodeHttpsResponse(url);
+    }
+  };
+  try {
+    const res = await once(href);
+    if (res.ok || res.status === 404 || init?.signal?.aborted) return res;
+    await res.body?.cancel().catch(() => undefined);
+  } catch (err) {
+    if (init?.signal?.aborted) throw err;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const mirror = mojangMirrorUrl(href);
+  return once(mirror || href);
+}
+
 function mavenProxyUrl(raw: string): string {
   let url: URL;
   try {
@@ -339,22 +425,164 @@ function installMavenFetchProxy(): void {
   if (g.__ucMavenFetch) return;
   g.__ucMavenFetch = true;
   const orig = globalThis.fetch.bind(globalThis);
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    let href = '';
+    let next = '';
     try {
-      const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      const next = mavenProxyUrl(href);
-      if (next !== href) {
-        if (typeof input === 'string' || input instanceof URL) return orig(next, init);
-        return orig(new Request(next, input), init);
-      }
+      href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      next = mavenProxyUrl(href);
     } catch {
-      /* оставляем исходный запрос */
+      return orig(input, init);
     }
-    return orig(input, init);
+    if (!next || next === href) return fetchDirectWithMirror(orig, href, init);
+    try {
+      const res = await orig(next, init);
+      if (res.ok || res.status === 404 || init?.signal?.aborted) return res;
+      await res.body?.cancel().catch(() => undefined);
+    } catch (err) {
+      if (init?.signal?.aborted) throw err;
+    }
+    // Прокси молчит или отвечает ошибкой — файл берём напрямую, а если хост Mojang оборвался, с зеркала.
+    return fetchDirectWithMirror(orig, href, init);
   }) as typeof fetch;
 }
 
 installMavenFetchProxy();
+
+/** Файл версии из каталога: Modrinth часто отдаёт только `file`, CurseForge — ещё и `files`. */
+function catalogPrimaryFile(version: any): { url: string; filename: string; size?: number; hashes?: { sha1?: string } } | null {
+  const files = Array.isArray(version?.files) ? version.files : [];
+  const fromList = files.find((item: any) => item?.primary && item?.url) || files.find((item: any) => item?.url);
+  const file = fromList?.url ? fromList : version?.file?.url ? version.file : null;
+  if (!file?.url) return null;
+  return {
+    url: String(file.url),
+    filename: String(file.filename || 'download'),
+    size: Number(file.size) || undefined,
+    hashes: file.hashes,
+  };
+}
+
+/** Проект и версия с сайта. Прямой Modrinth не знает id вида cf:. */
+async function loadCatalogDownload(projectId: string, versionId?: string): Promise<{ project: any; version: any } | null> {
+  const id = String(projectId || '').trim();
+  if (!id) return null;
+  let project: any = null;
+  try {
+    const res = await fetch(`${getApiBase()}/api/catalog/project/${encodeURIComponent(id)}`, {
+      headers: { 'User-Agent': 'Undefined-Client', Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      project = data?.project || data;
+    }
+  } catch {
+    /* ниже запасной Modrinth */
+  }
+  let version: any = null;
+  if (versionId && isCurseForgeProjectId(id)) {
+    try {
+      const res = await fetch(catalogCfFileUrl(id, versionId), {
+        headers: { 'User-Agent': 'Undefined-Client', Accept: 'application/json' },
+      });
+      if (res.ok) version = await res.json();
+    } catch {
+      /* список версий */
+    }
+  }
+  if (!version) {
+    try {
+      const res = await fetch(`${getApiBase()}/api/catalog/project/${encodeURIComponent(id)}/version`, {
+        headers: { 'User-Agent': 'Undefined-Client', Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data) ? data : (data?.versions || []);
+        version = versionId
+          ? list.find((item: any) => String(item?.id) === String(versionId))
+          : list[0];
+      }
+    } catch {
+      /* запасной Modrinth */
+    }
+  }
+  if (!version && !isCurseForgeProjectId(id)) {
+    const verRes = await fetch(
+      versionId
+        ? `https://api.modrinth.com/v2/version/${encodeURIComponent(versionId)}`
+        : `https://api.modrinth.com/v2/project/${encodeURIComponent(id)}/version`,
+      { headers: { 'User-Agent': 'Undefined-Client', Accept: 'application/json' } },
+    );
+    if (verRes.ok) {
+      const data = await verRes.json();
+      version = versionId ? data : (Array.isArray(data) ? data[0] : null);
+    }
+    if (!project) {
+      const projectRes = await fetch(`https://api.modrinth.com/v2/project/${encodeURIComponent(id)}`);
+      if (projectRes.ok) project = await projectRes.json();
+    }
+  }
+  if (!version) return null;
+  return { project, version };
+}
+
+/** Файлы модпака CurseForge лежат в manifest.json, а не в modrinth.index.json. */
+async function downloadCursePackFiles(instanceDir: string, send: (data: Record<string, unknown>) => void): Promise<void> {
+  const manifestPath = path.join(instanceDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) return;
+  let manifest: any = null;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return;
+  }
+  const rows = (Array.isArray(manifest?.files) ? manifest.files : []).filter((entry: any) => {
+    return Number(entry?.projectID || entry?.projectId) > 0 && Number(entry?.fileID || entry?.fileId) > 0;
+  });
+  if (!rows.length) return;
+  send({
+    kind: 'status',
+    key: 'smp.downloadingPackFiles',
+    params: { n: rows.length },
+  });
+  const modsDir = path.join(instanceDir, 'mods');
+  fs.mkdirSync(modsDir, { recursive: true });
+  let doneCount = 0;
+  await runWithConcurrency(rows, PROXY_MAX_CONCURRENT_DOWNLOADS, async (entry: any) => {
+    const projectId = Number(entry.projectID || entry.projectId);
+    const fileId = Number(entry.fileID || entry.fileId);
+    const label = String(fileId);
+    try {
+      const meta = await resolveCurseFileViaCatalog(projectId, fileId);
+      const fileName = path.basename(String(meta?.filename || `${fileId}.jar`));
+      const dest = path.join(modsDir, fileName);
+      if (!fs.existsSync(dest) || fs.statSync(dest).size <= 0) {
+        const url = meta?.url || (meta?.filename ? forgeCdnUrl(fileId, meta.filename) : '');
+        if (!url) throw new Error('Нет ссылки на файл CurseForge');
+        await downloadModrinthFile(url, dest, {
+          reason: 'modpack',
+          expectedSize: meta?.size,
+          sha1: meta?.sha1,
+        });
+      }
+      const i = ++doneCount;
+      send({
+        kind: 'status',
+        key: 'smp.packFile',
+        params: { i, n: rows.length, file: fileName, size: meta?.size ? (meta.size / 1024 / 1024).toFixed(1) : '0' },
+      });
+    } catch (err) {
+      if (isDownloadCancelled(err)) throw err;
+      const i = ++doneCount;
+      const msg = err instanceof Error ? err.message : String(err);
+      send({
+        kind: 'status',
+        key: 'smp.packFileErr',
+        params: { i, n: rows.length, file: label, msg },
+      });
+    }
+  });
+}
 
 function usesQuickPlay(gameVersion: string): boolean {
   if (gameVersion.startsWith('1.20') || gameVersion.startsWith('1.21')) return true;
@@ -367,6 +595,44 @@ function usesQuickPlay(gameVersion: string): boolean {
  * Патч применяется один раз; промис кэшируется, чтобы запуск игры мог его
  * дождаться, даже если патч ещё выполняется после отложенного старта.
  */
+// Хвост после модов и файлов модпака. eml отдаёт библиотеки первым вызовом:
+// держим их до пачки ресурсов, затем качаем ресурсы и только потом файлы игры.
+let deferredRuntimeFiles: any[] = [];
+let sawAssetBatch = false;
+
+function orderGameDownloads(list: any[]): any[] {
+  const files = Array.isArray(list) ? list : [];
+  const hasAsset = files.some((file) => file?.type === 'ASSET');
+  const onlyRuntime = files.length > 0 && files.every((file) => file?.type === 'LIBRARY' || file?.type === 'NATIVE');
+  if (hasAsset) {
+    const merged = [...files, ...deferredRuntimeFiles];
+    deferredRuntimeFiles = [];
+    sawAssetBatch = true;
+    return merged;
+  }
+  if (onlyRuntime && !sawAssetBatch) {
+    deferredRuntimeFiles = files;
+    return [];
+  }
+  if (deferredRuntimeFiles.length) {
+    const merged = [...files, ...deferredRuntimeFiles];
+    deferredRuntimeFiles = [];
+    return merged;
+  }
+  if (sawAssetBatch) {
+    sawAssetBatch = false;
+    deferredRuntimeFiles = [];
+  }
+  return files;
+}
+
+function packFileRank(filePath: string): number {
+  const text = String(filePath || '').replace(/\\/g, '/').toLowerCase();
+  if (text.startsWith('mods/') || text.includes('/mods/')) return 0;
+  if (text.startsWith('resourcepacks/') || text.startsWith('shaderpacks/') || text.startsWith('datapacks/')) return 2;
+  return 1;
+}
+
 let downloaderPatchPromise: Promise<void> | null = null;
 function ensureDownloaderPatched(): Promise<void> {
   if (!downloaderPatchPromise) downloaderPatchPromise = patchDownloaderVerification();
@@ -416,7 +682,7 @@ async function patchDownloaderVerification(): Promise<void> {
             missing.push(file);
           }
         }
-        return missing;
+        return orderGameDownloads(missing);
       }
       const cachePath = path.join(dest, 'eml-verify-cache.json');
       let cache: Record<string, { mtime: number; size: number; sha1: string }> = {};
@@ -465,7 +731,7 @@ async function patchDownloaderVerification(): Promise<void> {
       });
       await Promise.all(workers);
       try { fs.writeFileSync(cachePath, JSON.stringify(cache)); } catch {}
-      return results;
+      return orderGameDownloads(results);
     };
   } catch { /* patch failed, fall back to original behaviour */ }
 }
@@ -773,6 +1039,18 @@ async function patchEMLCache(): Promise<void> {
   if (emlCachePatched) return;
   emlCachePatched = true;
   try {
+    // eml сам кладёт isolated-сборку в %APPDATA%\.uclient\<id> и не видит перенос на другой диск.
+    const utilsMod = await (eval('import("eml-lib/lib/utils/utils.js")') as Promise<any>);
+    const utilsApi = utilsMod?.default;
+    if (utilsApi && typeof utilsApi.getRootFolder === 'function' && !utilsApi.__ucRootPatched) {
+      utilsApi.__ucRootPatched = true;
+      const origRoot = utilsApi.getRootFolder.bind(utilsApi);
+      utilsApi.getRootFolder = function (config: any) {
+        const slug = String(config?.profile?.slug || '').trim();
+        if (slug && config?.storage === 'isolated') return getInstanceRoot(slug);
+        return origRoot(config);
+      };
+    }
     const loaderMod = await (eval('import("eml-lib/lib/utils/loader.js")') as Promise<any>);
     const loaderApi = loaderMod?.default;
     if (loaderApi && typeof loaderApi.getInstaller === 'function' && !loaderApi.__ucInstallerPatched) {
@@ -1147,7 +1425,10 @@ async function patchEMLCache(): Promise<void> {
                 try { st = fs.statSync(zipPath); } catch { return false; }
                 return entry[path.relative(String(this.config?.root || ''), zipPath)] === st.mtimeMs;
               });
-              if (hit) return { files: [] };
+              if (hit) {
+                flattenNatives(nativesFolder);
+                return { files: [] };
+              }
             }
           } catch {}
           const result = await origExtractNatives.call(this, libraries);
@@ -1156,6 +1437,7 @@ async function patchEMLCache(): Promise<void> {
             if (natives.length > 0) {
               const nativesFolder = path.join(String(this.config?.root || ''), 'bin', String(versionId));
               if (fs.existsSync(nativesFolder)) {
+                flattenNatives(nativesFolder);
                 const marker: Record<string, any> = {};
                 natives.forEach((lib: any) => {
                   const zipPath = path.join(String(this.config?.root || ''), lib.path || '', lib.name || '');
@@ -1170,6 +1452,35 @@ async function patchEMLCache(): Promise<void> {
       }
     }
   } catch { /* патч не применился — остаёмся на поведении eml-lib */ }
+}
+
+/** Кладёт DLL из вложенных каталогов LWJGL 3 в корень natives и в natives/java. */
+function flattenNatives(dest: string): void {
+  const javaDir = path.join(dest, 'java');
+  fs.mkdirSync(javaDir, { recursive: true });
+  const skip = new Set(['java', 'jna', 'lwjgl', 'netty']);
+  const found: string[] = [];
+  const stack = [dest];
+  while (stack.length) {
+    const dir = stack.pop() as string;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (dir === dest && skip.has(entry.name)) continue;
+        stack.push(full);
+        continue;
+      }
+      if (/\.(dll|so|dylib|jnilib)$/i.test(entry.name)) found.push(full);
+    }
+  }
+  for (const src of found) {
+    const name = path.basename(src);
+    for (const folder of [dest, javaDir]) {
+      const target = path.join(folder, name);
+      if (path.resolve(src) === path.resolve(target)) continue;
+      fs.copyFileSync(src, target);
+    }
+  }
 }
 
 /** Базовое имя для eml.Launcher — используется как идентификатор 'root'. */
@@ -1335,6 +1646,22 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     return { ok: true, worker: workerNotified };
   });
 
+  ipcMain.handle('launcher:pause-downloads', () => {
+    pauseActiveDownloads();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('launcher:download-progress', { type: 'paused' });
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('launcher:resume-downloads', () => {
+    resumeActiveDownloads();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('launcher:download-progress', { type: 'resumed' });
+    }
+    return { ok: true };
+  });
+
   // Клиент, библиотеки, ассеты и лоадер — тем же путём, что и запуск, но без spawn.
   async function prefetchInstanceRuntimeInner(opts: PrefetchRuntimeOpts): Promise<void> {
     if (launchInProgress) throw new Error('Уже идёт запуск или загрузка');
@@ -1384,7 +1711,11 @@ export function initLauncher(mainWindow: BrowserWindow): void {
       launcher.on('launch_download', (total: { total?: { amount?: number } }) => {
         report({ kind: 'status', key: 'smp.downloadingMc', params: { n: total?.total?.amount || 0 } });
       });
-      launcher.on('download_progress', (p: { type?: string; total?: { size?: number }; downloaded?: { size?: number } }) => {
+      let lastMcProgress = 0;
+      launcher.on('download_progress', (p: { type?: string; total?: { size?: number; amount?: number }; downloaded?: { size?: number; amount?: number } }) => {
+        const now = Date.now();
+        if (now - lastMcProgress < 200) return;
+        lastMcProgress = now;
         const total = Number(p?.total?.size) || 0;
         const received = Number(p?.downloaded?.size) || 0;
         const percent = total > 0 ? Math.round((received / total) * 100) : 0;
@@ -1394,6 +1725,8 @@ export function initLauncher(mainWindow: BrowserWindow): void {
           received,
           total,
           filename: p?.type || 'Minecraft',
+          downloadedAmount: Number(p?.downloaded?.amount) || 0,
+          totalAmount: Number(p?.total?.amount) || 0,
         });
       });
       launcher.on('launch_install_loader', (payload: { loader?: { loader?: string; version?: string } }) => {
@@ -1443,20 +1776,11 @@ export function initLauncher(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('modrinth:download', async (_event, projectId: string, versionId?: string) => {
     try {
-      const [projectRes, verRes] = await Promise.all([
-        fetch(`https://api.modrinth.com/v2/project/${projectId}`),
-        versionId
-          ? fetch(`https://api.modrinth.com/v2/version/${versionId}`)
-          : fetch(`https://api.modrinth.com/v2/project/${projectId}/version`),
-      ]);
-      if (!verRes.ok) return { success: false, error: 'Version fetch failed' };
-
-      const project = projectRes.ok ? await projectRes.json() : null;
-      const version = versionId
-        ? await verRes.json()
-        : ((await verRes.json()) as any[])[0];
+      const loaded = await loadCatalogDownload(projectId, versionId);
+      const project = loaded?.project || null;
+      const version = loaded?.version || null;
       if (!version) return { success: false, error: 'Version not found' };
-      const file = version.files?.[0];
+      const file = catalogPrimaryFile(version);
       if (!file?.url) return { success: false, error: 'No file URL' };
 
       mainWindow.webContents.send('launcher:download-progress', {
@@ -1541,8 +1865,9 @@ export function initLauncher(mainWindow: BrowserWindow): void {
         // Каждый файл идёт через наш прокси с резервным прямым доступом к CDN.
         // Параллелизм ограничен лимитом прокси (4 загрузки на IP): выше — и
         // сервер начнёт отвечать 503 на собственные же запросы лаунчера.
-        const indexFiles = indexData.files;
-        if (Array.isArray(indexFiles) && indexFiles.length > 0) {
+        const indexFiles = Array.isArray(indexData.files) ? indexData.files : [];
+        indexFiles.sort((a: any, b: any) => packFileRank(String(a?.path || '')) - packFileRank(String(b?.path || '')));
+        if (indexFiles.length > 0) {
           mainWindow.webContents.send('launcher:download-progress', { kind: 'status', key: 'smp.downloadingPackFiles', params: { n: indexFiles.length } });
           const totalFiles = indexFiles.length;
           // Порядковый номер в логе считаем по факту завершения: при
@@ -1550,8 +1875,10 @@ export function initLauncher(mainWindow: BrowserWindow): void {
           let doneCount = 0;
 
           await runWithConcurrency(indexFiles, PROXY_MAX_CONCURRENT_DOWNLOADS, async (entry: any) => {
-            const dlUrl = entry?.downloads?.[0];
-            if (!dlUrl || !entry.path) {
+            const dlUrls = Array.isArray(entry?.downloads)
+              ? entry.downloads.filter((item: unknown) => typeof item === 'string' && String(item).startsWith('https://'))
+              : [];
+            if (!dlUrls.length || !entry.path) {
               const i = ++doneCount;
               mainWindow.webContents.send('launcher:download-progress', {
                 kind: 'status', key: 'smp.packFile', params: { i, n: totalFiles, file: entry?.path ? path.basename(String(entry.path)) : '—', size: '0' },
@@ -1581,26 +1908,39 @@ export function initLauncher(mainWindow: BrowserWindow): void {
             }
 
             try {
-              const { bytes } = await downloadModrinthFile(dlUrl, targetPath, {
-                reason: 'modpack',
-                sha1: entry.hashes?.sha1,
-                expectedSize: Number(entry.fileSize) || 0,
-                onProgress: (received, total) => {
-                  const percent = total > 0 ? Math.round((received / total) * 100) : 0;
-                  // Живой прогресс текущего файла (раньше UI молчал до конца файла)
-                  mainWindow.webContents.send('launcher:download-progress', {
-                    type: 'progress',
-                    percent,
-                    received,
-                    total,
-                    filename: `${name} (${doneCount + 1}/${totalFiles})`,
+              let bytes = 0;
+              let lastErr: unknown = null;
+              for (const url of dlUrls) {
+                try {
+                  const result = await downloadModrinthFile(url, targetPath, {
+                    reason: 'modpack',
+                    sha1: entry.hashes?.sha1,
+                    expectedSize: Number(entry.fileSize) || 0,
+                    onProgress: (received, total) => {
+                      const percent = total > 0 ? Math.round((received / total) * 100) : 0;
+                      mainWindow.webContents.send('launcher:download-progress', {
+                        type: 'progress',
+                        percent,
+                        received,
+                        total,
+                        filename: name,
+                        path: String(entry.path || ''),
+                      });
+                    },
                   });
-                },
-              });
+                  bytes = result.bytes;
+                  lastErr = null;
+                  break;
+                } catch (err) {
+                  if (isDownloadCancelled(err)) throw err;
+                  lastErr = err;
+                }
+              }
+              if (lastErr) throw lastErr;
               const i = ++doneCount;
               const size = (bytes / 1024 / 1024).toFixed(1);
               console.log(`[${i}/${totalFiles}] ${name} (${size} МБ)`);
-              mainWindow.webContents.send('launcher:download-progress', { kind: 'status', key: 'smp.packFile', params: { i, n: totalFiles, file: name, size } });
+              mainWindow.webContents.send('launcher:download-progress', { kind: 'status', key: 'smp.packFile', params: { i, n: totalFiles, file: name, path: String(entry.path || ''), size } });
             } catch (err) {
               if (isDownloadCancelled(err)) throw err;
               const i = ++doneCount;
@@ -1610,6 +1950,10 @@ export function initLauncher(mainWindow: BrowserWindow): void {
             }
           });
         }
+
+        await downloadCursePackFiles(instanceDir, (data) => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('launcher:download-progress', data);
+        });
 
         const gameVersion = indexData.dependencies?.minecraft || version.game_versions?.[0] || 'latest_release';
         const depLoaderMap: Record<string, string> = { 'fabric-loader': 'fabric', 'quilt-loader': 'quilt', 'forge': 'forge', 'neoforge': 'neoforge' };
@@ -2113,6 +2457,9 @@ export function initLauncher(mainWindow: BrowserWindow): void {
           }
         }
 
+        if (result.success) {
+          syncCslForBuild(instanceDir, String(build?.loader || 'vanilla'));
+        }
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -2760,6 +3107,93 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     } catch {
       return null;
     }
+  });
+
+  // ===== Каталог скинов сайта =====
+  // Пустой запрос — случайная страница базы. Текст ищет по описанию.
+  // Если курсор пустой и строка похожа на ник, первым идёт текущий скин Mojang.
+  function minecraftPlayerName(name: string): boolean {
+    return name.length >= 1 && name.length <= 16 && /^[A-Za-z0-9_]+$/.test(name);
+  }
+
+  async function fetchSkinLibraryPage(query: string, cursor: string): Promise<Record<string, unknown>> {
+    const base = getApiBase().replace(/\/+$/, '');
+    const url = new URL(`${base}/api/skin/library`);
+    url.searchParams.set('q', query);
+    if (cursor) url.searchParams.set('cursor', cursor);
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'UndefinedClient/1.0' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) return { ok: false, code: 'network' };
+      return await res.json();
+    } catch {
+      return { ok: false, code: 'network' };
+    }
+  }
+
+  async function fetchMojangPlayerSkin(name: string): Promise<{ name: string; profile: string; texture: string } | null> {
+    if (!minecraftPlayerName(name)) return null;
+    try {
+      const profileRes = await fetch(`https://api.mojang.com/users/profiles/minecraft/${encodeURIComponent(name)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'UndefinedClient/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (profileRes.status === 204 || profileRes.status === 404 || !profileRes.ok) return null;
+      const profile = await profileRes.json();
+      const id = String(profile?.id || '');
+      if (!/^[0-9a-fA-F]{32}$/.test(id)) return null;
+      const username = String(profile?.name || name);
+      const sessionRes = await fetch(`https://sessionserver.mojang.com/session/minecraft/profile/${id}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'UndefinedClient/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!sessionRes.ok) return null;
+      const session = await sessionRes.json();
+      const prop = (session.properties || []).find((row: { name?: string; value?: string }) => row?.name === 'textures');
+      if (!prop?.value) return null;
+      const textures = JSON.parse(Buffer.from(prop.value, 'base64').toString('utf8'));
+      const skin = String(textures?.textures?.SKIN?.url || '').replace(/^http:\/\//i, 'https://');
+      if (!skin.startsWith('https://')) return null;
+      return {
+        name: username,
+        profile: `https://crafty.gg/players/${encodeURIComponent(username)}`,
+        texture: skin,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function mergeCommunitySkins(
+    first: Array<{ name: string; profile: string; texture: string }>,
+    remote: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const extra = Array.isArray(remote.items) ? remote.items : null;
+    if (!extra) {
+      if (!first.length) return remote;
+      return { ok: true, code: 'ok', items: first, next: null };
+    }
+    for (const row of extra) {
+      const texture = String((row as { texture?: string })?.texture || '');
+      if (!texture || first.some((item) => item.texture === texture)) continue;
+      const name = String((row as { name?: string }).name || '');
+      const profile = String((row as { profile?: string }).profile || '');
+      first.push({ name, profile, texture });
+    }
+    if (!first.length) return { ok: true, code: 'missing', items: [], next: null };
+    return { ok: true, code: 'ok', items: first, next: remote.next ?? null };
+  }
+
+  ipcMain.handle('launcher:skins:community', async (_event, query: unknown, cursor: unknown) => {
+    const text = String(query || '').trim();
+    const pageCursor = String(cursor || '').trim();
+    const remote = await fetchSkinLibraryPage(text, pageCursor);
+    if (pageCursor) return remote;
+    const player = await fetchMojangPlayerSkin(text);
+    if (!player) return remote;
+    return mergeCommunitySkins([player], remote);
   });
 
   const skinsDir = path.join(appDataDir, 'skins');
@@ -3424,101 +3858,69 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     }
   }
 
-  function cslCacheDir(): string {
-    const dir = path.join(appDataDir, 'cache', 'customskinloader');
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
+  /** Клиент сам клал только Universal. Имена Fabric/Forge, которые поставил пользователь, не трогаем. */
+  function isClientCslJar(name: string): boolean {
+    const lower = String(name || '').trim().toLowerCase();
+    const stem = lower.endsWith('.disabled') ? lower.slice(0, -'.disabled'.length) : lower;
+    return stem.startsWith('customskinloader_universal-') && stem.endsWith('.jar');
   }
 
-  /** Скопировать кэшированный CSL jar в mods инстанса (синхронно, перед стартом MC). */
-  function copyCachedCslJarToInstance(instanceDir: string): boolean {
+  function isModJarName(name: string): boolean {
+    const lower = String(name || '').toLowerCase();
+    return lower.endsWith('.jar') || lower.endsWith('.jar.disabled');
+  }
+
+  function instanceHasForeignMods(instanceDir: string): boolean {
     const modsDir = path.join(instanceDir, 'mods');
-    fs.mkdirSync(modsDir, { recursive: true });
-    if (fs.readdirSync(modsDir).some((f) => /customskinloader/i.test(f))) return true;
-    const cache = cslCacheDir();
-    const cached = fs.existsSync(cache)
-      ? fs.readdirSync(cache).find((f) => /customskinloader/i.test(f) && f.endsWith('.jar'))
-      : undefined;
-    if (!cached) return false;
+    if (!fs.existsSync(modsDir)) return false;
     try {
-      fs.copyFileSync(path.join(cache, cached), path.join(modsDir, cached));
-      console.log('[cosmetics] CSL jar restored from cache →', cached);
-      return true;
-    } catch (err) {
-      console.warn('[cosmetics] CSL cache copy failed:', err);
+      return fs.readdirSync(modsDir).some((name) => isModJarName(name) && !isClientCslJar(name));
+    } catch {
       return false;
     }
   }
 
-  /** Поставить CustomSkinLoader из Modrinth (+ кэш), если ещё нет */
+  /** Fabric/Forge/NeoForge/Quilt, любой не-vanilla загрузчик или уже лежащие моды. */
+  function buildForbidsCsl(loader: string, instanceDir: string): boolean {
+    const key = String(loader || '').trim().toLowerCase();
+    if (key === 'fabric' || key === 'forge' || key === 'neoforge' || key === 'quilt') return true;
+    if (key && key !== 'vanilla') return true;
+    return instanceHasForeignMods(instanceDir);
+  }
+
+  function stripClientCslJars(modsDir: string): void {
+    if (!fs.existsSync(modsDir)) return;
+    for (const name of fs.readdirSync(modsDir)) {
+      if (!isClientCslJar(name)) continue;
+      try {
+        fs.unlinkSync(path.join(modsDir, name));
+        console.log('[cosmetics] removed auto CustomSkinLoader', name);
+      } catch (err) {
+        console.warn('[cosmetics] failed to remove auto CSL', name, err);
+      }
+    }
+  }
+
+  /** Ваниль без модов не трогаем. Модовой сборке CSL не ставим и снимаем автодобавленный Universal. */
+  function syncCslForBuild(instanceDir: string, loader: string): void {
+    if (buildForbidsCsl(loader, instanceDir)) {
+      stripClientCslJars(path.join(instanceDir, 'mods'));
+    }
+  }
+
+  /** CustomSkinLoader в сборки с модами больше не ставим. */
   async function ensureCustomSkinLoader(
     instanceDir: string,
     loader: string,
-    mcVersion: string,
+    _mcVersion: string,
   ): Promise<boolean> {
-    const modsDir = path.join(instanceDir, 'mods');
-    fs.mkdirSync(modsDir, { recursive: true });
-    if (fs.readdirSync(modsDir).some((f) => /customskinloader/i.test(f))) return true;
-    if (copyCachedCslJarToInstance(instanceDir)) return true;
-
-    const loaderKey = (loader || 'fabric').toLowerCase();
-    if (loaderKey === 'vanilla') {
-      console.log('[cosmetics] CSL skipped (vanilla — только upload на аккаунт)');
+    syncCslForBuild(instanceDir, loader);
+    if (buildForbidsCsl(loader, instanceDir)) {
+      console.log('[cosmetics] CSL skipped (modded build)');
       return false;
     }
-
-    const fetchVersions = async (gameVer?: string): Promise<any[]> => {
-      const params = new URLSearchParams();
-      params.set('loaders', JSON.stringify([loaderKey]));
-      if (gameVer) params.set('game_versions', JSON.stringify([gameVer]));
-      const qs = params.toString();
-      const headers = { 'User-Agent': 'UndefinedClient/cosmetics' };
-      let verRes = await fetch(
-        `https://api.modrinth.com/v2/project/customskinloader/version?${qs}`,
-        { headers },
-      );
-      if (!verRes.ok) {
-        verRes = await fetch(
-          `https://api.modrinth.com/v2/project/idDyhF5z/version?${qs}`,
-          { headers },
-        );
-      }
-      if (!verRes.ok) return [];
-      const versions = (await verRes.json()) as any[];
-      return Array.isArray(versions) ? versions : [];
-    };
-
-    try {
-      let versions = await fetchVersions(mcVersion);
-      if (!versions.length) {
-        console.warn('[cosmetics] CSL: нет версии для', loaderKey, mcVersion, '— fallback без game_versions');
-        versions = await fetchVersions();
-      }
-      const version = versions[0];
-      const file = version?.files?.find((f: any) => f.primary) || version?.files?.[0];
-      if (!file?.url) {
-        console.warn('[cosmetics] CSL: пустой список файлов Modrinth');
-        return false;
-      }
-
-      const cacheDest = path.join(cslCacheDir(), file.filename);
-      if (!fs.existsSync(cacheDest)) {
-        armDownloads();
-        await downloadModrinthFile(file.url, cacheDest, {
-          reason: 'standalone',
-          expectedSize: file.size,
-          sha1: file.hashes?.sha1,
-        });
-      }
-      const dest = path.join(modsDir, file.filename);
-      fs.copyFileSync(cacheDest, dest);
-      const ok = fs.existsSync(dest);
-      console.log('[cosmetics] CSL installed', { dest, ok, ver: version?.version_number });
-      return ok;
-    } catch (err) {
-      console.warn('[cosmetics] CustomSkinLoader install failed:', err);
-      return false;
-    }
+    console.log('[cosmetics] CSL skipped (vanilla — только upload на аккаунт)');
+    return false;
   }
 
   /** Записать LocalSkin (+ CSL) во все известные сборки — клик в UI без buildId */
@@ -3544,7 +3946,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     if (prefer?.buildId) {
       targets.push({
         id: String(prefer.buildId),
-        loader: prefer.loader || 'fabric',
+        loader: prefer.loader || 'vanilla',
         gameVersion: prefer.gameVersion || '1.20.1',
       });
     }
@@ -3552,7 +3954,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
       if (!b?.id) continue;
       targets.push({
         id: String(b.id),
-        loader: String(b.loader || 'fabric'),
+        loader: String(b.loader || 'vanilla'),
         gameVersion: String(b.gameVersion || '1.20.1'),
       });
     }
@@ -3571,9 +3973,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
           useLocalCape,
         });
         local = true;
-        if (String(t.loader).toLowerCase() !== 'vanilla') {
-          if (await ensureCustomSkinLoader(instanceDir, t.loader, t.gameVersion)) csl = true;
-        }
+        await ensureCustomSkinLoader(instanceDir, t.loader, t.gameVersion);
       } catch (err) {
         console.warn('[cosmetics] mirror to build failed', buildId, err);
       }
@@ -3639,13 +4039,11 @@ export function initLauncher(mainWindow: BrowserWindow): void {
       fs.mkdirSync(instanceDir, { recursive: true });
       writeLocalCosmetics(instanceDir, username, null, null, accType, { useLocalCape: false });
       local = true;
-      if (String(cosmetics.loader || 'vanilla').toLowerCase() !== 'vanilla') {
-        csl = await ensureCustomSkinLoader(
-          instanceDir,
-          cosmetics.loader || 'fabric',
-          cosmetics.gameVersion || '1.20.1',
-        );
-      }
+      csl = await ensureCustomSkinLoader(
+        instanceDir,
+        cosmetics.loader || 'vanilla',
+        cosmetics.gameVersion || '1.20.1',
+      );
     }
 
     const prevMeta = readActiveCosmeticsMeta();
@@ -4570,15 +4968,26 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     return undefined;
   }
 
-  function readZipEntry(zipPath: string, entryName: string): Buffer | null {
+  function readAt(fd: number, offset: number, length: number): Buffer | null {
+    if (length <= 0 || offset < 0) return null;
+    const buf = Buffer.alloc(length);
+    let got = 0;
+    while (got < length) {
+      const n = fs.readSync(fd, buf, got, length - got, offset + got);
+      if (n <= 0) break;
+      got += n;
+    }
+    return got === length ? buf : null;
+  }
+
+  /** Zip64 и битый хвост: прежний полный разбор, чтобы редкий архив не пропал из списка. */
+  function readZipEntryFull(zipPath: string, entryName: string): Buffer | null {
     try {
       const buf = fs.readFileSync(zipPath);
-      // Find EOCD (End of Central Directory Record)
-      let eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4B, 0x05, 0x06]));
+      const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4B, 0x05, 0x06]));
       if (eocd < 0) return null;
       const cdOffset = buf.readUInt32LE(eocd + 16);
       const cdEntries = buf.readUInt16LE(eocd + 10);
-      // Search central directory for the entry
       let pos = cdOffset;
       const entryNameLower = entryName.replace(/\//g, '\\').toLowerCase();
       for (let i = 0; i < cdEntries; i++) {
@@ -4589,17 +4998,14 @@ export function initLauncher(mainWindow: BrowserWindow): void {
         const localOffset = buf.readUInt32LE(pos + 42);
         const name = buf.toString('utf8', pos + 46, pos + 46 + nameLen).replace(/\//g, '\\').toLowerCase();
         if (name === entryNameLower) {
-          // Read from local file header
-          let lPos = localOffset;
-          if (buf.readUInt32LE(lPos) !== 0x04034B50) return null;
-          const compMethod = buf.readUInt16LE(lPos + 8);
-          const compSize = buf.readUInt32LE(lPos + 18);
-          const uncompSize = buf.readUInt32LE(lPos + 22);
-          const lNameLen = buf.readUInt16LE(lPos + 26);
-          const lExtraLen = buf.readUInt16LE(lPos + 28);
-          const dataStart = lPos + 30 + lNameLen + lExtraLen;
+          if (buf.readUInt32LE(localOffset) !== 0x04034B50) return null;
+          const compMethod = buf.readUInt16LE(localOffset + 8);
+          const compSize = buf.readUInt32LE(localOffset + 18);
+          const lNameLen = buf.readUInt16LE(localOffset + 26);
+          const lExtraLen = buf.readUInt16LE(localOffset + 28);
+          const dataStart = localOffset + 30 + lNameLen + lExtraLen;
           const data = buf.subarray(dataStart, dataStart + compSize);
-          if (compMethod === 0) return data;
+          if (compMethod === 0) return Buffer.from(data);
           if (compMethod === 8) return zlib.inflateRawSync(data);
           return null;
         }
@@ -4609,9 +5015,79 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     return null;
   }
 
+  // Читаем только хвост, каталог и нужную запись. Полный jar в память не поднимаем.
+  function readZipEntry(zipPath: string, entryName: string): Buffer | null {
+    let fd = -1;
+    try {
+      fd = fs.openSync(zipPath, 'r');
+      const size = fs.fstatSync(fd).size;
+      if (size < 22) return null;
+      const tailLen = Math.min(size, 65557);
+      const tail = readAt(fd, size - tailLen, tailLen);
+      if (!tail) return null;
+      const eocdRel = tail.lastIndexOf(Buffer.from([0x50, 0x4B, 0x05, 0x06]));
+      if (eocdRel < 0) return null;
+      const cdEntries = tail.readUInt16LE(eocdRel + 10);
+      const cdSize = tail.readUInt32LE(eocdRel + 12);
+      const cdOffset = tail.readUInt32LE(eocdRel + 16);
+      if (cdEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+        fs.closeSync(fd);
+        fd = -1;
+        return readZipEntryFull(zipPath, entryName);
+      }
+      if (cdSize <= 0 || cdOffset + cdSize > size) return null;
+      const cd = readAt(fd, cdOffset, cdSize);
+      if (!cd) return null;
+      const entryNameLower = entryName.replace(/\//g, '\\').toLowerCase();
+      let pos = 0;
+      for (let i = 0; i < cdEntries; i++) {
+        if (pos + 46 > cd.length || cd.readUInt32LE(pos) !== 0x02014B50) break;
+        const nameLen = cd.readUInt16LE(pos + 28);
+        const extraLen = cd.readUInt16LE(pos + 30);
+        const commentLen = cd.readUInt16LE(pos + 32);
+        const compMethod = cd.readUInt16LE(pos + 10);
+        const compSize = cd.readUInt32LE(pos + 20);
+        const localOffset = cd.readUInt32LE(pos + 42);
+        const name = cd.toString('utf8', pos + 46, pos + 46 + nameLen).replace(/\//g, '\\').toLowerCase();
+        if (name === entryNameLower) {
+          const local = readAt(fd, localOffset, 30);
+          if (!local || local.readUInt32LE(0) !== 0x04034B50) return null;
+          const lNameLen = local.readUInt16LE(26);
+          const lExtraLen = local.readUInt16LE(28);
+          const data = readAt(fd, localOffset + 30 + lNameLen + lExtraLen, compSize);
+          if (!data) return null;
+          if (compMethod === 0) return data;
+          if (compMethod === 8) return zlib.inflateRawSync(data);
+          return null;
+        }
+        pos += 46 + nameLen + extraLen + commentLen;
+      }
+    } catch {}
+    finally {
+      if (fd >= 0) fs.closeSync(fd);
+    }
+    return null;
+  }
+
   function tryParseJson(buf: Buffer | null): any {
     if (!buf) return null;
     try { return JSON.parse(buf.toString('utf-8')); } catch { return null; }
+  }
+
+  const modInfoCache = new Map<string, { mtimeMs: number; size: number; info: { name: string; version: string; id?: string; description?: string } | null }>();
+
+  function readCachedModInfo(jarPath: string): { name: string; version: string; id?: string; description?: string } | null {
+    try {
+      const stat = fs.statSync(jarPath);
+      const hit = modInfoCache.get(jarPath);
+      if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.info;
+      const info = readFabricModInfo(jarPath) || readQuiltModInfo(jarPath) || readForgeModInfo(jarPath);
+      modInfoCache.set(jarPath, { mtimeMs: stat.mtimeMs, size: stat.size, info });
+      if (modInfoCache.size > 4000) modInfoCache.clear();
+      return info;
+    } catch {
+      return readFabricModInfo(jarPath) || readQuiltModInfo(jarPath) || readForgeModInfo(jarPath);
+    }
   }
 
   function readFabricModInfo(jarPath: string): { name: string; version: string; id?: string; description?: string } | null {
@@ -4691,7 +5167,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
         let id = '';
         let description = '';
         if (contentType === 'mod') {
-          const info = readFabricModInfo(fullPath) || readQuiltModInfo(fullPath) || readForgeModInfo(fullPath);
+          const info = readCachedModInfo(fullPath);
           if (info) { name = info.name; version = info.version; description = info.description || ''; id = info.id || ''; }
         }
         if (!description) {
@@ -4736,6 +5212,25 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     } catch {}
   }
 
+  async function sha1File(filePath: string): Promise<string> {
+    const hash = crypto.createHash('sha1');
+    const stream = fs.createReadStream(filePath);
+    for await (const chunk of stream) hash.update(chunk as Buffer);
+    return hash.digest('hex');
+  }
+
+  async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<unknown>): Promise<void> {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next];
+        next += 1;
+        await fn(item);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   async function enrichWithModrinth(item: any, projectType: string, cache: Record<string, any>): Promise<any> {
     if (!item.name) return delete item.fullPath, item;
     try {
@@ -4744,19 +5239,39 @@ export function initLauncher(mainWindow: BrowserWindow): void {
       let description = '';
       let hash = '';
 
+      let mtimeMs = 0;
+      let size = 0;
       if (item.fullPath) {
         try {
           const stat = fs.statSync(item.fullPath);
           if (stat.isFile()) {
-            const buf = await fs.promises.readFile(item.fullPath);
-            hash = crypto.createHash('sha1').update(buf).digest('hex');
+            mtimeMs = stat.mtimeMs;
+            size = stat.size;
           }
         } catch {}
       }
 
-      // Check cache by filename + hash
+      // Тот же файл: размер и время совпали, повторно jar не читаем и не хешируем.
       const cachedEntry = cache[item.filename];
+      if (cachedEntry && cachedEntry.size === size && cachedEntry.mtimeMs === mtimeMs && size > 0) {
+        if (cachedEntry.projectId) {
+          item.projectId = cachedEntry.projectId;
+          item.iconUrl = cachedEntry.iconUrl || '';
+          if (!item.description) item.description = cachedEntry.description || '';
+        }
+        return delete item.fullPath, item;
+      }
+
+      if (item.fullPath && size > 0) {
+        try {
+          hash = await sha1File(item.fullPath);
+        } catch {}
+      }
+
+      // Check cache by filename + hash
       if (cachedEntry && cachedEntry.hash === hash && cachedEntry.projectId) {
+        cachedEntry.mtimeMs = mtimeMs;
+        cachedEntry.size = size;
         item.projectId = cachedEntry.projectId;
         item.iconUrl = cachedEntry.iconUrl || '';
         if (!item.description) item.description = cachedEntry.description || '';
@@ -4823,11 +5338,13 @@ export function initLauncher(mainWindow: BrowserWindow): void {
           iconUrl: iconUrl || '',
           description: item.description || '',
           hash: hash || '',
+          mtimeMs,
+          size,
           cachedAt: new Date().toISOString(),
         };
       } else if (hash) {
         // Remember that this file has no match (avoid re-fetching)
-        cache[item.filename] = { projectId: '', iconUrl: '', description: '', hash, cachedAt: new Date().toISOString() };
+        cache[item.filename] = { projectId: '', iconUrl: '', description: '', hash, mtimeMs, size, cachedAt: new Date().toISOString() };
       }
     } catch (e) {
       console.warn(`Failed to enrich ${item.filename}:`, e);
@@ -4846,7 +5363,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     result.shaders = scanFolder(path.join(root, 'shaderpacks'), ['.zip'], 'shader');
     result.datapacks = scanFolder(path.join(root, 'datapacks'), ['.zip'], 'datapack');
     const allItems = [...result.mods, ...result.resourcepacks, ...result.shaders, ...result.datapacks];
-    await Promise.all(allItems.map(item => enrichWithModrinth(item, item.contentType, cache)));
+    await mapLimit(allItems, 3, (item) => enrichWithModrinth(item, item.contentType, cache));
     saveCache(root, cache);
     return result;
   });
@@ -5368,7 +5885,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
         writeLocalCosmetics(instanceDir, launchUsername, launchSkinPng, launchCapeForLocal, accTypeLaunch || 'offline', {
           useLocalCape: launchUseLocalCape,
         });
-        if (String(launchLoader).toLowerCase() !== 'vanilla') copyCachedCslJarToInstance(instanceDir);
+        syncCslForBuild(instanceDir, String(launchLoader));
       } catch (err) {
         console.warn('[cosmetics] local write on launch failed:', err);
       }
@@ -5388,9 +5905,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
             { useLocalCape: launchUseLocalCape },
           );
         }
-        if (String(launchLoader).toLowerCase() !== 'vanilla') {
-          copyCachedCslJarToInstance(instanceDir);
-        }
+        syncCslForBuild(instanceDir, String(launchLoader));
         neutralizeConflictingCapeMods(instanceDir);
         console.log('[cosmetics] restored LocalSkin/CSL before spawn', {
           buildId: config.buildId,
@@ -5429,6 +5944,14 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     }
 
     const gameVersion = mcConfig.version || 'latest_release';
+    // До spawn снимаем автодобавленный CSL из модовой сборки. Ваниль без модов не трогаем.
+    if (config.buildId) {
+      try {
+        await ensureCustomSkinLoader(getInstanceRoot(String(config.buildId)), String(launchLoader), String(gameVersion));
+      } catch (err) {
+        console.warn('[cosmetics] CSL ensure before launch failed:', err);
+      }
+    }
     let javaPath: string;
     try {
       const javaVer = await resolveJavaVersion(gameVersion);
@@ -5546,6 +6069,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
       sendProgress({
         kind: 'download',
         message: [p.type, fileInfo, sizeInfo].filter(Boolean).join(' · '),
+        fileType: p.type,
         total: p.total,
         downloaded: p.downloaded,
         speed: p.speed,
@@ -5662,6 +6186,16 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     });
 
     launcherInstance.on('launch_close', (code: number | null) => {
+      if (userStoppedGame) {
+        userStoppedGame = false;
+        launcherInstance = null;
+        launchInProgress = false;
+        skipServerDownloads = false;
+        clearRunningGameMarker(appDataDir);
+        activeGameBuildId = null;
+        stopAdoptedGameWatch();
+        return;
+      }
       const closedBuildId = activeGameBuildId || String(config.buildId || '');
       launcherInstance = null;
       launchInProgress = false;
@@ -5693,6 +6227,16 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     });
 
     launcherInstance.on('launch_crash', (crash: any) => {
+      if (userStoppedGame) {
+        userStoppedGame = false;
+        launcherInstance = null;
+        launchInProgress = false;
+        skipServerDownloads = false;
+        clearRunningGameMarker(appDataDir);
+        activeGameBuildId = null;
+        stopAdoptedGameWatch();
+        return;
+      }
       launcherInstance = null;
       launchInProgress = false;
       skipServerDownloads = false;
@@ -5803,7 +6347,7 @@ export function initLauncher(mainWindow: BrowserWindow): void {
 
     const cache = loadCache(root);
     const allItems = [...result.mods, ...result.resourcepacks, ...result.shaders, ...result.datapacks];
-    Promise.all(allItems.map(item => enrichWithModrinth(item, item.contentType, cache))).then(() => {
+    mapLimit(allItems, 3, (item) => enrichWithModrinth(item, item.contentType, cache)).then(() => {
       saveCache(root, cache);
       if (!mainWindow || mainWindow.isDestroyed()) return;
       const payload = JSON.parse(JSON.stringify(result, (k, v) => (k === 'fullPath' ? undefined : v)));
@@ -5857,11 +6401,30 @@ export function initLauncher(mainWindow: BrowserWindow): void {
     }
 
     instanceWatchers.set(buildId, entry);
-    // Первичный снимок на случай ручных правок до открытия UI
-    scheduleScan();
+    // Первый снимок уже делает scan-instance при открытии редактора. Повторный проход сразу после него снова читал все jar.
   });
 
   ipcMain.handle('launcher:detect-running-game', async () => detectAndAdoptRunningGame({ emit: true }));
+
+  ipcMain.handle('launcher:stop-game', async (_event, buildId: string) => {
+    const slug = sanitizeBuildId(String(buildId || ''));
+    if (!slug) return { ok: false, error: 'bad_id' };
+    userStoppedGame = true;
+    const killed = await stopJavaForBuild(slug);
+    if (!killed) {
+      userStoppedGame = false;
+      return { ok: false, error: 'not_running' };
+    }
+    clearRunningGameMarker(appDataDir);
+    stopAdoptedGameWatch();
+    activeGameBuildId = null;
+    launchInProgress = false;
+    skipServerDownloads = false;
+    sendProgress({ kind: 'close', key: 'smp.closed', params: { code: 0 }, code: 0, stopped: true });
+    if (!launcherInstance) userStoppedGame = false;
+    else setTimeout(() => { userStoppedGame = false; }, 5000);
+    return { ok: true };
+  });
 
   // После старта окна — подхватить MC, оставшийся с прошлого запуска лаунчера
   setTimeout(() => {

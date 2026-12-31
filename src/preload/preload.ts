@@ -10,6 +10,17 @@ function apiBaseFromArgv(): string {
 setApiBase(apiBaseFromArgv() || process.env.UC_API_BASE || process.env.UC_NEWS_API_BASE);
 
 const { platform, versions } = process;
+
+// Класс нужен до первой отрисовки, иначе на macOS мелькнут кнопки Windows.
+function markDarwinTitlebar(): void {
+  if (platform !== 'darwin') return;
+  document.documentElement?.classList.add('platform-darwin');
+  document.body?.classList.add('platform-darwin');
+}
+
+markDarwinTitlebar();
+window.addEventListener('DOMContentLoaded', markDarwinTitlebar);
+
 contextBridge.exposeInMainWorld('electronAPI', {
   getPlatformInfo: () => ({ platform: platform, nodeVersion: versions.node }),
   apiBase: getApiBase(),
@@ -20,9 +31,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('edge:changed', handler);
   },
   adoptEdge: (base: string) => ipcRenderer.send('edge:adopt', base),
+  getConnectionRoute: () => ipcRenderer.invoke('connection:get') as Promise<'ru' | 'eu'>,
+  setConnectionRoute: (route: 'ru' | 'eu') => ipcRenderer.invoke('connection:set', route) as Promise<'ru' | 'eu'>,
   windowMinimize: () => ipcRenderer.send('window:minimize'),
   windowMaximize: () => ipcRenderer.send('window:maximize'),
   windowClose: () => ipcRenderer.send('window:close'),
+  creamDevtools: (on: boolean) => ipcRenderer.send('cream:devtools', Boolean(on)),
+  listScreenSources: () => ipcRenderer.invoke('screen:list'),
+  armScreenShare: (id: string) => ipcRenderer.invoke('screen:arm', id),
+  selfScreenSource: () => ipcRenderer.invoke('screen:self') as Promise<string>,
+  startScreenCapture: (fps: number) => ipcRenderer.invoke('screen:start', fps),
+  tuneScreenCapture: (fps: number) => ipcRenderer.invoke('screen:tune', fps),
+  stopScreenCapture: () => ipcRenderer.invoke('screen:stop'),
+  readScreenFrame: () => ipcRenderer.invoke('screen:frame') as Promise<ArrayBuffer | null>,
 
   launch: (config: any) => ipcRenderer.invoke('launcher:launch', config),
   detectRunningGame: () =>
@@ -36,6 +57,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       pid?: number;
       startedAt?: number;
     }>,
+  stopGame: (buildId: string) =>
+    ipcRenderer.invoke('launcher:stop-game', buildId) as Promise<{ ok: boolean; error?: string }>,
 
   authOffline: (username: string) => ipcRenderer.invoke('launcher:auth:offline', username),
   authMicrosoft: () => ipcRenderer.invoke('launcher:auth:microsoft'),
@@ -63,6 +86,31 @@ contextBridge.exposeInMainWorld('electronAPI', {
   removeServer: (id: string) => ipcRenderer.invoke('launcher:server:remove', id),
   serverStatus: (ip: string) => ipcRenderer.invoke('servers:status', ip),
   voiceRelayRtt: (host: string) => ipcRenderer.invoke('voice:rtt', host) as Promise<number | null>,
+  probeRtt: (hosts: string[]) => ipcRenderer.invoke('net:probe-rtt', hosts) as Promise<Array<number | null>>,
+  regionRtt: () => ipcRenderer.invoke('net:region-rtt') as Promise<{ moscow?: number | null; europe?: number | null }>,
+  listEmotes: () => ipcRenderer.invoke('launcher:emotes:list') as Promise<Array<{ id: string; name: string; author?: string; document?: unknown }>>,
+  socialCatalog: () => ipcRenderer.invoke('social:catalog'),
+  socialSnapshot: () => ipcRenderer.invoke('social:snapshot'),
+  socialUser: (id: string) => ipcRenderer.invoke('social:user', id),
+  socialServer: (id: string) => ipcRenderer.invoke('social:server', id),
+  socialDiscover: () => ipcRenderer.invoke('social:discover'),
+  socialSyncServers: (payload: unknown) => ipcRenderer.invoke('social:sync-servers', payload),
+  socialSetGuildTag: (userId: string, serverId: string) => ipcRenderer.invoke('social:set-guild-tag', userId, serverId),
+  socialSetVisibility: (payload: unknown) => ipcRenderer.invoke('social:set-visibility', payload),
+  socialSetServerTag: (payload: unknown) => ipcRenderer.invoke('social:set-server-tag', payload),
+  socialSetUserBanner: (payload: unknown) => ipcRenderer.invoke('social:set-user-banner', payload),
+  socialSetProfile: (payload: unknown) => ipcRenderer.invoke('social:set-profile', payload),
+  socialGiftPrime: (payload: unknown) => ipcRenderer.invoke('social:gift-prime', payload),
+  socialApplyBoost: (payload: unknown) => ipcRenderer.invoke('social:apply-boost', payload),
+  socialReleaseBoost: (payload: unknown) => ipcRenderer.invoke('social:release-boost', payload),
+  socialAdminGrantBadge: (payload: unknown) => ipcRenderer.invoke('social:admin-grant-badge', payload),
+  socialAdminRevokeBadge: (payload: unknown) => ipcRenderer.invoke('social:admin-revoke-badge', payload),
+  socialAdminSubscription: (payload: unknown) => ipcRenderer.invoke('social:admin-subscription', payload),
+  socialAdminBoosts: (payload: unknown) => ipcRenderer.invoke('social:admin-boosts', payload),
+  socialAdminServerBadge: (payload: unknown) => ipcRenderer.invoke('social:admin-server-badge', payload),
+  socialAdminStatus: () => ipcRenderer.invoke('social:admin-status'),
+  socialNativeOpen: () => ipcRenderer.invoke('social:native-open'),
+  socialNativeClose: () => ipcRenderer.invoke('social:native-close'),
   fetchServerCatalog: (force?: boolean) => ipcRenderer.invoke('servers:catalog', force === true),
   fetchServerDetail: (source: string, id: string) => ipcRenderer.invoke('servers:detail', source, id),
   fetchServerHistory: (projectId: string, serverId: string, period: string) =>
@@ -70,6 +118,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   getSkinData: (uuid: string, serverUrl?: string) => ipcRenderer.invoke('launcher:skin:get', uuid, serverUrl),
   fetchSkinImage: (url: string) => ipcRenderer.invoke('launcher:skin:fetch', url),
+  profileLinkPage: (url: string) => ipcRenderer.invoke('profile:link-page', url),
+  profileLinkImage: (url: string) => ipcRenderer.invoke('profile:link-image', url),
+  searchCommunitySkins: (query: string, cursor?: string) => ipcRenderer.invoke('launcher:skins:community', query || '', cursor || ''),
   getElyWornSkin: (nickname: string, force?: boolean) => ipcRenderer.invoke('launcher:ely:wornSkin', nickname, force),
   saveSkin: (skin: any) => ipcRenderer.invoke('launcher:skin:save', skin),
   loadSkins: () => ipcRenderer.invoke('launcher:skin:load'),
@@ -84,6 +135,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getModrinthVersions: (projectId: string) => ipcRenderer.invoke('modrinth:versions', projectId),
   downloadMod: (projectId: string, versionId?: string) => ipcRenderer.invoke('modrinth:download', projectId, versionId),
   cancelDownloads: () => ipcRenderer.invoke('launcher:cancel-downloads') as Promise<{ ok: boolean }>,
+  pauseDownloads: () => ipcRenderer.invoke('launcher:pause-downloads') as Promise<{ ok: boolean }>,
+  resumeDownloads: () => ipcRenderer.invoke('launcher:resume-downloads') as Promise<{ ok: boolean }>,
   installMod: (buildId: string, projectId: string, versionId?: string, contentType?: string, options?: { force?: boolean; skipDeps?: boolean; installOptional?: boolean }) => ipcRenderer.invoke('launcher:install-mod', buildId, projectId, versionId, contentType, options),
   resolveProjectByName: (name: string) => ipcRenderer.invoke('modrinth:resolve-project-by-name', name),
 

@@ -1,6 +1,7 @@
 // Оверлеи чатов v2: подсказки, контекстные меню, модалки, тосты, выбор эмодзи, просмотр изображений.
 import { IC } from './icons';
 import { esc } from './util';
+import { fixedPx, uiZoom } from '../ui-zoom';
 
 // ===== Слой оверлеев =====
 
@@ -16,12 +17,15 @@ export function layer(): HTMLElement {
 }
 
 export function clampToViewport(el: HTMLElement, x: number, y: number, pad = 8): void {
+  // x/y и размер окна — viewport. left/top у fixed внутри body zoom нужно делить.
+  const z = uiZoom();
   const r = el.getBoundingClientRect();
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const left = Math.max(pad, Math.min(x, vw - r.width - pad));
-  const top = Math.max(pad, Math.min(y, vh - r.height - pad));
-  // Целые координаты: иначе мелкие SVG в меню рисуются между пикселями и мылятся
+  const w = r.width / z;
+  const h = r.height / z;
+  const vw = window.innerWidth / z;
+  const vh = window.innerHeight / z;
+  const left = Math.max(pad, Math.min(fixedPx(x), vw - w - pad));
+  const top = Math.max(pad, Math.min(fixedPx(y), vh - h - pad));
   el.style.left = `${Math.round(left)}px`;
   el.style.top = `${Math.round(top)}px`;
 }
@@ -110,6 +114,8 @@ export type MenuItem =
       disabled?: boolean;
       checked?: boolean;
       hint?: string;
+      cls?: string;
+      style?: string;
       onClick?: () => void;
       sub?: MenuItem[];
     };
@@ -151,7 +157,8 @@ function buildMenu(items: MenuItem[], onClose: () => void): HTMLElement {
     }
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = `cv2-menu__item${it.danger ? ' is-danger' : ''}${it.sub ? ' has-sub' : ''}${it.hint ? ' has-hint' : ''}`;
+    b.className = `cv2-menu__item${it.danger ? ' is-danger' : ''}${it.sub ? ' has-sub' : ''}${it.hint ? ' has-hint' : ''}${it.cls ? ` ${it.cls}` : ''}`;
+    if (it.style) b.setAttribute('style', it.style);
     b.disabled = Boolean(it.disabled);
     b.innerHTML = `${it.icon ? `<span class="cv2-menu__ico">${it.icon}</span>` : ''}<span class="cv2-menu__text"><span class="cv2-menu__label">${esc(it.label)}</span>${
       it.hint ? `<span class="cv2-menu__hint">${esc(it.hint)}</span>` : ''
@@ -168,7 +175,7 @@ function buildMenu(items: MenuItem[], onClose: () => void): HTMLElement {
         layer().appendChild(subEl);
         const r = b.getBoundingClientRect();
         clampToViewport(subEl, r.right + 4, r.top - 6);
-        if (subEl.getBoundingClientRect().left < r.right) clampToViewport(subEl, r.left - subEl.offsetWidth - 4, r.top - 6);
+        if (subEl.getBoundingClientRect().left < r.right) clampToViewport(subEl, r.left - subEl.offsetWidth * uiZoom() - 4, r.top - 6);
         requestAnimationFrame(() => subEl?.classList.add('is-on'));
       });
     } else {
@@ -196,10 +203,10 @@ export function openMenu(items: MenuItem[], at: { x: number; y: number } | HTMLE
       x = r.right + 6;
       y = r.top;
     } else if (opts.side === 'top') {
-      x = opts.align === 'end' ? r.right - el.offsetWidth : r.left;
-      y = r.top - el.offsetHeight - 6;
+      x = opts.align === 'end' ? r.right - el.offsetWidth * uiZoom() : r.left;
+      y = r.top - el.offsetHeight * uiZoom() - 6;
     } else {
-      x = opts.align === 'end' ? r.right - el.offsetWidth : r.left;
+      x = opts.align === 'end' ? r.right - el.offsetWidth * uiZoom() : r.left;
       y = r.bottom + 6;
     }
     el.style.transformOrigin = opts.side === 'top' ? 'bottom' : 'top';
@@ -558,8 +565,8 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string) => 
     <div class="cv2-pop__bar" data-emo-rail></div>`;
   layer().appendChild(el);
   const r = anchor.getBoundingClientRect();
-  if (opts.side === 'left') clampToViewport(el, r.left - el.offsetWidth - 8, r.top - 40);
-  else clampToViewport(el, r.right - el.offsetWidth, r.top - el.offsetHeight - 10);
+  if (opts.side === 'left') clampToViewport(el, r.left - el.offsetWidth * uiZoom() - 8, r.top - 40);
+  else clampToViewport(el, r.right - el.offsetWidth * uiZoom(), r.top - el.offsetHeight * uiZoom() - 10);
   pickerEl = el;
   requestAnimationFrame(() => el.classList.add('is-on'));
 

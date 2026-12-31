@@ -1,10 +1,10 @@
-// Сайт один, входов два. Москва с части VPN не отвечает, Германия отдаёт тот же сайт.
-// Лаунчер берёт тот вход, который реально установил соединение.
+// Сайт один, входов два. Маршрут выбирается в настройках: Россия или Европа.
+// Оба входа — имена хостов. Сырой IP Москвы в резолвер не подставляем.
 
 import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import { API_EDGE_EU, API_EDGE_MSK, getApiBase, setApiBase } from '../shared/apiBase';
+import { API_EDGE_EU, API_EDGE_MSK, getApiBase, lockApiEdge, setApiBase } from '../shared/apiBase';
 
 export const EDGE_MSK = API_EDGE_MSK;
 export const EDGE_EU = API_EDGE_EU;
@@ -69,11 +69,34 @@ export function apiBaseForRelayHost(host: string | null | undefined): string {
 
 const listeners = new Set<(base: string) => void>();
 let pinned = false;
+let failoverOff = false;
 let watchTimer: ReturnType<typeof setInterval> | null = null;
 let failStreak = 0;
 
 export function isEdgePinned(): boolean {
-  return pinned;
+  return pinned || failoverOff;
+}
+
+function connectionPath(): string {
+  return path.join(app.getPath('userData'), 'connection.json');
+}
+
+/** Ручной маршрут. Пока файл не записан — Россия: лаунчер и так сидит на местном адресе. */
+export function readConnectionRoute(): 'ru' | 'eu' {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(connectionPath(), 'utf8'));
+    return parsed?.route === 'eu' ? 'eu' : 'ru';
+  } catch {
+    return 'ru';
+  }
+}
+
+function writeConnectionRoute(route: 'ru' | 'eu'): void {
+  try {
+    fs.writeFileSync(connectionPath(), JSON.stringify({ route }));
+  } catch {
+    /* выбор маршрута не обязан переживать ошибку диска */
+  }
 }
 
 export function onEdgeChange(fn: (base: string) => void): () => void {
@@ -97,11 +120,26 @@ export function adoptEdge(base: string, reason: string): boolean {
   return true;
 }
 
-/**
- * До окна выбирает вход, который отвечает. Если живы оба, берётся быстрый.
- * Явный UC_API_BASE не трогаем.
- */
+/** Включает маршрут. save=false — запасной вход на этот запуск, настройка в файле не меняется. */
+export function applyConnectionRoute(route: 'ru' | 'eu', save = true): string {
+  const id = route === 'eu' ? 'eu' : 'ru';
+  if (save) writeConnectionRoute(id);
+  failoverOff = true;
+  const edge = EDGES.find((item) => item.id === (id === 'eu' ? 'eu' : 'msk')) || EDGES[0];
+  const note = id === 'ru' ? 'маршрут: Россия' : 'маршрут: Европа';
+  const changed = adoptEdge(edge.base, note);
+  if (!changed) console.log(`[edge] ${edge.id} (${note})`);
+  lockApiEdge();
+  return edge.base;
+}
+
 export async function selectEdge(): Promise<string> {
+  const byCountry = process.env.UC_EDGE_BY_COUNTRY;
+  if (byCountry === 'msk' || byCountry === 'eu') {
+    const save = process.env.UC_EDGE_KEEP_CHOICE !== '0';
+    return applyConnectionRoute(byCountry === 'eu' ? 'eu' : 'ru', save);
+  }
+
   const forced = String(process.env.UC_API_BASE || process.env.UC_NEWS_API_BASE || '').trim();
   if (forced && forced !== EDGE_MSK && forced !== EDGE_EU) {
     pinned = true;
@@ -109,49 +147,56 @@ export async function selectEdge(): Promise<string> {
     return forced;
   }
 
-  const preferred = readPreference();
-  const initial = EDGES.find((edge) => edge.id === preferred) || EDGES[0];
-  adoptEdge(initial.base, 'сохранённый вход');
+  const closer = await pickCloserEdge();
+  if (closer) {
+    const changed = adoptEdge(closer.edge.base, closer.note);
+    if (!changed) console.log(`[edge] ${closer.edge.id} (${closer.note})`);
+    return closer.edge.base;
+  }
 
-  // Окно не ждёт медленный край. Если оба успели за короткий бюджет — берём быстрый сразу.
-  const choose = chooseFasterEdge(preferred);
-  await Promise.race([
-    choose,
-    new Promise<void>((resolve) => setTimeout(resolve, 400)),
-  ]);
+  const preferred = readPreference();
+  const fallback = EDGES.find((edge) => edge.id === preferred) || EDGES[0];
+  const note = preferred ? 'оба входа молчат, сохранённый' : 'оба входа молчат';
+  const changed = adoptEdge(fallback.base, note);
+  if (!changed) console.log(`[edge] ${fallback.id} (${note})`);
   return getApiBase();
 }
 
-async function chooseFasterEdge(preferred: string | null): Promise<void> {
-  const measured = await Promise.all(
-    EDGES.map(async (edge) => ({ edge, ms: await probe(edge.base) })),
-  );
-  const alive = measured.filter((row): row is { edge: Edge; ms: number } => row.ms != null);
-  let chosen = EDGES.find((edge) => edge.id === preferred) || EDGES[0];
-  if (alive.length === 1) {
-    chosen = alive[0].edge;
-  } else if (alive.length > 1) {
-    alive.sort((a, b) => a.ms - b.ms);
-    const best = alive[0];
-    const previous = alive.find((row) => row.edge.id === preferred);
-    chosen = previous && previous.ms - best.ms <= 40 ? previous.edge : best.edge;
-  } else {
-    return;
-  }
-  const note = alive.map((row) => `${row.edge.id}=${row.ms}ms`).join(' ');
-  adoptEdge(chosen.base, note);
+/** Первый успешный ответ и есть более близкий вход. Молчащий край решение не держит. */
+function pickCloserEdge(): Promise<{ edge: Edge; note: string } | null> {
+  return new Promise((resolve) => {
+    let pending = EDGES.length;
+    let settled = false;
+    const finish = (value: { edge: Edge; note: string } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    for (const edge of EDGES) {
+      void probe(edge.base).then((ms) => {
+        if (settled) return;
+        pending -= 1;
+        if (ms != null) {
+          finish({ edge, note: `${edge.id} ближе, ${ms} мс` });
+          return;
+        }
+        if (pending === 0) finish(null);
+      });
+    }
+    setTimeout(() => finish(null), PROBE_MS + 50);
+  });
 }
 
 /** Если выбранный вход перестал отвечать, сайт переходит на второй. */
 export function startEdgeWatch(): void {
-  if (pinned || watchTimer) return;
+  if (pinned || failoverOff || watchTimer) return;
   watchTimer = setInterval(() => {
     void checkEdge();
   }, 20000);
 }
 
 async function checkEdge(): Promise<void> {
-  if (pinned) return;
+  if (pinned || failoverOff) return;
   const current = EDGES.find((edge) => edge.base === getApiBase()) || EDGES[0];
   const other = EDGES.find((edge) => edge.id !== current.id) || EDGES[1];
   const ms = await probe(current.base);

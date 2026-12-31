@@ -23,7 +23,7 @@ import { V, vcJoin } from './rtc';
 import { toast } from './overlays';
 import { setDmHidden } from './views/sidebar';
 import { ensureProfile } from './views/aside';
-import { feedCtx, rememberScroll, removeFromFeed } from './views/chat';
+import { feedCtx, prependOlderToFeed, rememberScroll } from './views/chat';
 import { sameId } from './util';
 import type { ConvKey, FriendsTab, Message, View } from './types';
 
@@ -43,13 +43,21 @@ export function openWorlds(): void {
   go({ kind: 'worlds' });
 }
 
-export function openFriends(tab: FriendsTab = 'online'): void {
+export function openFriends(tab: FriendsTab = 'all'): void {
   if (tab !== 'add') S.ui.addFriendStatus = null;
   go({ kind: 'friends', tab });
 }
 
 export function openInvites(): void {
   go({ kind: 'invites' });
+}
+
+export function openTravel(): void {
+  go({ kind: 'travel' });
+}
+
+export function openPrime(): void {
+  go({ kind: 'prime' });
 }
 
 export async function openDm(peerId: number): Promise<void> {
@@ -143,8 +151,18 @@ async function openConv(key: ConvKey): Promise<void> {
     await loadHistory(key);
   }
   if (activeKey() !== key) return;
+  const before = c.unreadFrom;
   markUnreadFrom(key);
-  invalidate('feed');
+  const feed = document.getElementById('cv2-feed');
+  // Скелет ставит тот же data-key до прихода истории. Совпадение ключа — ещё не лента.
+  const fresh = Boolean(
+    feed &&
+      feed.isConnected &&
+      feed.dataset.key === key &&
+      feed.dataset.rev === String(c.rev) &&
+      !feed.querySelector('.cv2-feed__skel'),
+  );
+  if (!fresh || before !== c.unreadFrom) invalidate('feed');
   ack(key);
 }
 
@@ -214,8 +232,10 @@ export async function loadOlder(): Promise<void> {
   if (!ctx) return;
   const c = conv(ctx.key);
   if (!c.hasMore || c.loading) return;
+  // Первое уже показанное сообщение: после догрузки вставляем только пачку выше него.
+  const firstKept = document.getElementById('cv2-feed')?.querySelector('.cv2-msg[data-mid]')?.getAttribute('data-mid') || undefined;
   const n = await loadHistory(ctx.key, true);
-  if (n >= 0 && feedCtx()?.key === ctx.key) invalidate('feed');
+  if (n >= 0 && feedCtx()?.key === ctx.key) prependOlderToFeed(ctx, firstKept);
 }
 
 // ===== Отправка =====
@@ -240,7 +260,9 @@ function payloadFor(key: ConvKey, text: string, replyId: number | null, att?: At
   };
   if (kind === 'dm') return { type: 'chat_message', receiver_id: id, ...base };
   const roomId = S.view.kind === 'server' || S.view.kind === 'group' ? S.view.roomId : 0;
-  const found = roomId ? roomId : [...S.details.entries()].find(([, d]) => allTextChannels(d).some((c) => c.id === id))?.[0];
+  const found = roomId
+    ? roomId
+    : [...S.details.entries()].find(([, d]) => allTextChannels(d).some((c) => c.id === id) || allVoiceChannels(d).some((c) => c.id === id))?.[0];
   if (!found) return null;
   return { type: 'room_message', room_id: found, channel_id: id, ...base };
 }
@@ -249,7 +271,8 @@ const pendingTimers = new Map<string, number>();
 
 function trackPending(key: ConvKey, m: Message): void {
   const t = window.setTimeout(() => {
-    if (!m.pending) return;
+    // Сервер уже принял — «не отправлено» не ставим, даже если эхо задержалось.
+    if (!m.pending || m.accepted) return;
     m.pending = false;
     m.failed = true;
     if (activeKey() === key) invalidate('feed');
@@ -257,18 +280,50 @@ function trackPending(key: ConvKey, m: Message): void {
   pendingTimers.set(String(m.id), t);
 }
 
-/** Эхо мастера: заменяем локальное «отправляется» на настоящее сообщение. */
-export function resolvePending(key: ConvKey, real: Message): boolean {
-  const c = conv(key);
-  const i = c.list.findIndex((m) => m.pending && sameId(m.sender_id, real.sender_id) && (m.text === real.text || (m.attachment_name && m.attachment_name === real.attachment_name)));
-  if (i < 0) return false;
-  const old = c.list[i]!;
-  const t = pendingTimers.get(String(old.id));
+function clearPendingTimer(id: number | string): void {
+  const t = pendingTimers.get(String(id));
   if (t) window.clearTimeout(t);
-  pendingTimers.delete(String(old.id));
+  pendingTimers.delete(String(id));
+}
+
+function stickerId(text: string | null | undefined): string {
+  return /^\[\[sticker:(\d+)\]\]$/.exec(String(text || '').trim())?.[1] || '';
+}
+
+/** Локальная строка и эхо — одно и то же исходящее. */
+function sameOutgoing(local: Message, real: Message): boolean {
+  const mine = sameId(local.sender_id, S.me.id);
+  const senderOk =
+    sameId(local.sender_id, real.sender_id) ||
+    (mine && Boolean(S.me.username) && real.sender_username === S.me.username);
+  if (!senderOk) return false;
+  const a = String(local.text || '').trim();
+  const b = String(real.text || '').trim();
+  if (a && a === b) return true;
+  if (local.attachment_name && local.attachment_name === real.attachment_name) return true;
+  const sa = stickerId(a);
+  return Boolean(sa) && sa === stickerId(b);
+}
+
+/** Эхо мастера: заменяем локальное «отправляется» на настоящее сообщение. */
+export function resolvePending(key: ConvKey, real: Message): number | string | null {
+  const c = conv(key);
+  const locals = c.list.filter((m) => (m.pending || m.local) && !m.failed);
+  const mine = locals.filter((m) => sameId(m.sender_id, real.sender_id) || (sameId(m.sender_id, S.me.id) && real.sender_username === S.me.username));
+  const hit = mine.find((m) => sameOutgoing(m, real)) || (mine.length === 1 ? mine[0] : undefined);
+  if (!hit) return null;
+  const i = c.list.indexOf(hit);
+  if (i < 0) return null;
+  const old = c.list[i]!;
+  clearPendingTimer(old.id);
   releasePreview(old);
+  // Настоящее сообщение уже в списке (история или раннее эхо): убираем только временную строку.
+  if (c.list.some((m, idx) => idx !== i && sameId(m.id, real.id))) {
+    c.list.splice(i, 1);
+    return old.id;
+  }
   c.list[i] = real;
-  return true;
+  return old.id;
 }
 
 /** Ошибка без привязки к сообщению: помечаем последнее отправляемое как неотправленное. */
@@ -278,11 +333,10 @@ export function failLastPending(): boolean {
   const c = conv(key);
   for (let i = c.list.length - 1; i >= 0; i--) {
     const m = c.list[i]!;
-    if (m.pending) {
+    if (m.pending && !m.accepted) {
       m.pending = false;
       m.failed = true;
-      const t = pendingTimers.get(String(m.id));
-      if (t) window.clearTimeout(t);
+      clearPendingTimer(m.id);
       invalidate('feed');
       return true;
     }
@@ -313,9 +367,20 @@ export async function sendText(key: ConvKey, raw: string, att?: Attachment): Pro
     attachment_mime: att?.mime ?? null,
     attachment_preview: att?.preview ?? null,
     reply_to_id: reply ? Number(reply.id) : null,
-    reply_to: reply ? { id: Number(reply.id), sender_id: reply.sender_id, sender_username: reply.sender_username, text: reply.text } : null,
+    reply_to: reply
+      ? {
+          id: Number(reply.id),
+          sender_id: reply.sender_id,
+          sender_username: reply.sender_username,
+          sender_avatar_url: reply.sender_avatar_url,
+          sender_avatar_color: reply.sender_avatar_color,
+          text: reply.text,
+          created_at: reply.created_at,
+        }
+      : null,
     reactions: [],
     pending: true,
+    local: true,
   };
   conv(key).list.push(m);
   S.ui.replyTo = null;
@@ -324,11 +389,20 @@ export async function sendText(key: ConvKey, raw: string, att?: Attachment): Pro
   invalidate('feed');
   try {
     await wsSend(payload);
-  } catch (e) {
+    // POST прошёл: сервер сообщение принял. Ошибка «не отправлено» после этого — ложная.
+    m.accepted = true;
+    m.failed = false;
     m.pending = false;
-    m.failed = true;
-    toast(errText(e), 'error');
-    invalidate('feed');
+    clearPendingTimer(m.id);
+    if (activeKey() === key) invalidate('feed');
+  } catch (e) {
+    if (!m.accepted) {
+      m.pending = false;
+      m.failed = true;
+      clearPendingTimer(m.id);
+      toast(errText(e), 'error');
+      invalidate('feed');
+    }
   }
   bumpConvOrder(key, m);
   return true;
@@ -475,14 +549,20 @@ export async function deleteMessage(key: ConvKey, id: number | string): Promise<
     return;
   }
   const c = conv(key);
-  c.list = c.list.filter((m) => !sameId(m.id, id));
+  const msg = c.list.find((m) => sameId(m.id, id));
+  if (msg) {
+    msg.deleted = true;
+    msg.text = '';
+    msg.attachment_url = null;
+    msg.attachment_preview = null;
+    msg.attachment_name = null;
+    msg.reactions = [];
+  }
   if (S.ui.replyTo && sameId(S.ui.replyTo.msg.id, id)) {
     S.ui.replyTo = null;
     invalidate('composer');
   }
-  const ctx = feedCtx();
-  if (ctx?.key === key) removeFromFeed(ctx, id);
-  else invalidate('feed');
+  invalidate('feed');
 }
 
 export async function pinMessage(key: ConvKey, id: number | string, pinned: boolean): Promise<void> {

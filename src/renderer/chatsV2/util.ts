@@ -75,12 +75,25 @@ export function setMasterBase(url: string | null | undefined): void {
   if (v) masterBase = v;
 }
 
+/** Безопасное значение для CSS url(): кавычки и скобки из адреса не должны ломать стиль. */
+export function cssUrl(url: string): string {
+  return String(url || '')
+    .replace(/\\/g, '%5C')
+    .replace(/'/g, '%27')
+    .replace(/"/g, '%22')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\s/g, '%20');
+}
+
 /** Абсолютный URL для относительных путей мастера (/users/avatars/…, /rooms/files/…). */
 export function assetUrl(pathOrUrl: string | null | undefined): string {
   if (!pathOrUrl) return '';
   let raw = String(pathOrUrl).trim();
   if (!raw) return '';
-  if (/^(https?:|data:|blob:)/i.test(raw)) return raw;
+  if (/^(javascript|vbscript):/i.test(raw)) return '';
+  if (/^data:/i.test(raw)) return /^data:image\/(png|jpe?g|gif|webp);/i.test(raw) ? raw : '';
+  if (/^(https?:|blob:)/i.test(raw)) return raw;
   // Попавшие из кэша file:// и Windows-пути — берём только имя файла аватара
   if (/^file:/i.test(raw) || /^\/?[A-Za-z]:[\\/]/.test(raw)) {
     const name = raw.replace(/\\/g, '/').split('/').pop() || '';
@@ -135,7 +148,12 @@ export function fmtFullTime(iso: string | null | undefined): string {
   });
 }
 
+/** Подпись разделителя дня: сегодня, вчера или полная дата. */
 export function fmtDayDivider(d: Date): string {
+  const now = new Date();
+  if (sameDay(d, now)) return 'Сегодня';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameDay(d, yesterday)) return 'Вчера';
   return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
@@ -188,9 +206,13 @@ function mentionize(
       if (uid) return `${pre}<span class="${cls}" data-act="user" data-uid="${uid}">@${esc(name)}</span>`;
       return `${pre}<span class="${cls}">@${esc(name)}</span>`;
     })
-    .replace(/(^|\s)#([A-Za-z0-9_\u0400-\u04FF.-]{1,60})/g, (full, pre: string, name: string) => {
+    .replace(/(^|\s)#([A-Za-z0-9_\u0400-\u04FF.-]{1,60})/g, (full, pre: string, raw: string) => {
+      // Точка в конце фразы («#правила.») не часть имени канала.
+      const name = raw.replace(/[.\-]+$/g, '');
+      if (!name) return full;
       const html = opts.channelAt?.(name);
-      return html ? `${pre}${html}` : full;
+      if (!html) return full;
+      return `${pre}${html}${raw.slice(name.length)}`;
     });
 }
 
@@ -232,7 +254,7 @@ export function plainPreview(text: string | null | undefined, max = 80): string 
 
 export type AvatarOpts = {
   size?: number;
-  status?: 'online' | 'offline' | 'none';
+  status?: 'online' | 'busy' | 'dnd' | 'offline' | 'none';
   /** Цвет обводки точки статуса — фон под аватаром */
   ring?: string;
   game?: string | null;
@@ -241,6 +263,8 @@ export type AvatarOpts = {
   cls?: string;
   /** Инициалы в заглушке (серверы); у людей заглушка — пустой серый круг, как в референсе */
   letters?: boolean;
+  /** Числовой id владельца: по нему лицо подставляется без пересборки строки */
+  uid?: number;
 };
 
 export function avatarHtml(name: string, url: string | null | undefined, color: string | null | undefined, o: AvatarOpts = {}): string {
@@ -248,18 +272,42 @@ export function avatarHtml(name: string, url: string | null | undefined, color: 
   const src = assetUrl(url);
   // Без своего цвета тон заглушки берётся из контекста (--cv2-ava-fb): сайдбар, лента, карточки различаются
   const bg = color ? `;--ava-bg:${esc(color)}` : '';
-  const inner = src
-    ? `<img src="${esc(src)}" alt="" draggable="false" loading="lazy" onerror="this.remove()">`
-    : '';
+  // src не ставим в разметку: до декода браузер рисует битую картинку.
+  const inner = src ? `<img data-cv2-src="${esc(src)}" alt="" draggable="false">` : '';
   const letters = o.letters ? `<span class="cv2-ava__txt" style="font-size:${Math.round(size * 0.38)}px">${esc(initials(name))}</span>` : '';
   const dot =
     o.status && o.status !== 'none'
       ? `<span class="cv2-ava__dot is-${o.status}" style="--ring:${o.ring || 'var(--cv2-bg-side)'}"></span>`
       : '';
   const game = o.gameIcon
-    ? `<span class="cv2-ava__game" style="--ring:${o.ring || 'var(--cv2-bg-side)'}"><img src="${esc(o.gameIcon)}" alt="" onerror="this.parentElement.remove()"></span>`
+    ? `<span class="cv2-ava__game" style="--ring:${o.ring || 'var(--cv2-bg-side)'}"><img data-cv2-src="${esc(o.gameIcon)}" alt="" draggable="false"></span>`
     : '';
-  return `<span class="cv2-ava ${o.speaking ? 'is-speaking' : ''} ${o.cls || ''}" style="--s:${size}px${bg}">${letters}${inner}${dot}${game}</span>`;
+  const uidAttr = o.uid ? ` data-uid="${o.uid}"` : '';
+  return `<span class="cv2-ava ${o.speaking ? 'is-speaking' : ''} ${o.cls || ''}"${uidAttr} style="--s:${size}px${bg}">${letters}${inner}${dot}${game}</span>`;
+}
+
+/** Картинка аватара меняется на месте: строка и уже показанное лицо не пересоздаются. */
+export function setAvaSrc(ava: Element, url: string | null | undefined): void {
+  const src = assetUrl(url);
+  const img = ava.querySelector<HTMLImageElement>(':scope > img');
+  if (!src) {
+    img?.remove();
+    return;
+  }
+  if (img?.dataset.cv2Src === src) return;
+  const next = document.createElement('img');
+  next.alt = '';
+  next.draggable = false;
+  next.dataset.cv2Src = src;
+  if (img) img.replaceWith(next);
+  else ava.insertBefore(next, ava.querySelector('.cv2-ava__dot'));
+}
+
+/** Готовая голова во всех видимых аватарах этого человека. */
+export function patchUserFace(uid: number, url: string): void {
+  if (!uid) return;
+  const nodes = document.querySelectorAll(`.cv2-ava[data-uid="${uid}"]`);
+  for (const ava of Array.from(nodes)) setAvaSrc(ava, url);
 }
 
 /** Цвет иконки группы по id (как в референсе: бирюзовый, фиолетовый и т.д.). */
@@ -305,3 +353,100 @@ export function copyText(text: string): void {
   }
   fallback();
 }
+
+// ===== Аватары: картинка только после успешных байтов =====
+
+const avatarOk = new Set<string>();
+const avatarBad = new Set<string>();
+const avatarWait = new Map<string, Promise<boolean>>();
+const avatarTries = new Map<string, number>();
+
+function showAvatar(img: HTMLImageElement, src: string): void {
+  img.onload = () => img.classList.add('is-on');
+  img.onerror = () => {
+    img.classList.remove('is-on');
+    img.removeAttribute('src');
+  };
+  img.src = src;
+  if (img.complete && img.naturalWidth > 0) img.classList.add('is-on');
+}
+
+function armAvatar(img: HTMLImageElement): void {
+  if (img.dataset.cv2Bound === '1') return;
+  const src = img.dataset.cv2Src || '';
+  if (!src) return;
+  img.dataset.cv2Bound = '1';
+  if (avatarBad.has(src)) return;
+  if (avatarOk.has(src)) {
+    showAvatar(img, src);
+    return;
+  }
+  let job = avatarWait.get(src);
+  if (!job) {
+    job = new Promise((resolve) => {
+      const probe = new Image();
+      probe.onload = () => {
+        avatarOk.add(src);
+        resolve(true);
+      };
+      probe.onerror = () => {
+        const n = (avatarTries.get(src) || 0) + 1;
+        avatarTries.set(src, n);
+        // Первый обрыв (слоты сети, база мастера ещё пустая) не хоронит URL навсегда.
+        if (n >= 3) avatarBad.add(src);
+        else avatarWait.delete(src);
+        resolve(false);
+      };
+      probe.src = src;
+    });
+    avatarWait.set(src, job);
+  }
+  void job.then((ok) => {
+    if (!img.isConnected) return;
+    if (ok) {
+      showAvatar(img, src);
+      return;
+    }
+    if (avatarBad.has(src)) return;
+    window.setTimeout(() => {
+      if (!img.isConnected || avatarBad.has(src) || avatarOk.has(src)) return;
+      img.dataset.cv2Bound = '';
+      armAvatar(img);
+    }, 500);
+  });
+}
+
+const avatarView = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const img = entry.target as HTMLImageElement;
+    avatarView.unobserve(img);
+    armAvatar(img);
+  }
+}, { rootMargin: '280px' });
+
+function watchAvatar(img: HTMLImageElement): void {
+  if (img.dataset.cv2Bound === '1' || img.dataset.cv2Watch === '1') return;
+  img.dataset.cv2Watch = '1';
+  avatarView.observe(img);
+}
+
+function scanAvatars(node: ParentNode): void {
+  if (node instanceof HTMLImageElement && node.hasAttribute('data-cv2-src')) watchAvatar(node);
+  node.querySelectorAll?.('img[data-cv2-src]').forEach((img) => watchAvatar(img as HTMLImageElement));
+}
+
+function bootAvatarImages(): void {
+  scanAvatars(document);
+  const mo = new MutationObserver((records) => {
+    for (const rec of records) {
+      rec.addedNodes.forEach((node) => {
+        if (node instanceof HTMLElement) scanAvatars(node);
+      });
+    }
+  });
+  mo.observe(document.documentElement, { childList: true, subtree: true });
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootAvatarImages);
+else bootAvatarImages();

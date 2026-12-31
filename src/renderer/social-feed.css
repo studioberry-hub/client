@@ -47,9 +47,9 @@
   margin: 0 0 12px;
   padding: 4px;
   box-sizing: border-box;
-  border: 1px solid #303030;
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #303030);
   border-radius: 12px;
-  background: #272727;
+  background: color-mix(in srgb, var(--accent) 5%, #272727);
   gap: 0;
 }
 
@@ -77,7 +77,7 @@
 
 .nr-tabs__btn.is-active {
   color: #fff;
-  background: #3C3C3C;
+  background: color-mix(in srgb, var(--accent) 5%, #3C3C3C);
 }
 
 .nr-tabs__btn.is-active::after {
@@ -118,17 +118,14 @@
   gap: 12px;
   min-width: 0;
   width: 280px;
-  position: fixed;
-  top: calc(var(--titlebar-height, 32px) + 16px);
+  /* В потоке сетки, не fixed: zoom масштаба интерфейса иначе сдвигает left на каждом шаге. */
+  position: sticky;
+  top: 16px;
+  align-self: start;
   z-index: 4;
   max-height: calc(100vh - var(--titlebar-height, 32px) - 32px);
   overflow: auto;
   padding-bottom: 4px;
-  visibility: hidden;
-}
-
-.nr-rail.is-placed {
-  visibility: visible;
 }
 
 .nr-card {
@@ -364,7 +361,7 @@
   height: 24px;
   border-radius: 2px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   flex-shrink: 0;
   image-rendering: pixelated;
 }
@@ -485,9 +482,9 @@
   flex-shrink: 0;
   margin: 0 0 12px;
   padding: 8px 9px;
-  border: 1px solid #383838;
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #383838);
   border-radius: 12px;
-  background: #282828;
+  background: color-mix(in srgb, var(--accent) 5%, #282828);
   box-sizing: border-box;
   min-height: 58px;
 }
@@ -532,7 +529,7 @@
   border: none;
   border-radius: 8px;
   resize: none;
-  background: #1F1F1F;
+  background: color-mix(in srgb, var(--accent) 5%, #1F1F1F);
   color: #fff;
   font-family: 'Nekst', system-ui, sans-serif;
   font-size: 16px;
@@ -700,8 +697,8 @@
 }
 
 .sf-skel {
-  background: #282828;
-  border: 1px solid #383838;
+  background: color-mix(in srgb, var(--accent) 5%, #282828);
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #383838);
   border-radius: 12px;
   padding: 12px;
 }
@@ -799,8 +796,8 @@ html.animations-off .sf-skel__tags span {
 /* ===== Пост ===== */
 .sf-post {
   position: relative;
-  background: #282828;
-  border: 1px solid #383838;
+  background: color-mix(in srgb, var(--accent) 5%, #282828);
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #383838);
   border-radius: 12px;
   padding: 0;
   overflow: visible;
@@ -837,7 +834,7 @@ html.animations-off .sf-skel__tags span {
   border: 0;
   border-radius: 4px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   display: block;
   image-rendering: pixelated;
 }
@@ -879,6 +876,7 @@ html.animations-off .sf-skel__tags span {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .sf-post__verified {
@@ -886,6 +884,46 @@ html.animations-off .sf-skel__tags span {
   height: 18px;
   flex-shrink: 0;
   display: block;
+}
+
+.sf-post__badge,
+.sf-pm__name-row .sf-post__badge {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+}
+
+.sf-post__badge img {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+}
+
+.sf-post__marks {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.sf-post__tag {
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 4px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font-size: 12px;
+  flex: none;
+}
+
+.sf-pm__name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
 }
 
 .sf-post__time {
@@ -1463,7 +1501,7 @@ html.animations-off .sf-details > summary::before {
   padding: 4px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
-  background: #1c1c1c;
+  background: color-mix(in srgb, var(--accent) 5%, #1c1c1c);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   transform-origin: bottom right;
 }
@@ -1616,7 +1654,7 @@ html.animations-off .sf-details > summary::before {
   height: 56px;
   border-radius: 8px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   flex-shrink: 0;
 }
 
@@ -1640,7 +1678,7 @@ html.animations-off .sf-details > summary::before {
   height: 36px;
   border-radius: 4px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   flex-shrink: 0;
   image-rendering: pixelated;
   margin-top: 2px;
@@ -1697,8 +1735,8 @@ html.animations-off .sf-details > summary::before {
 .sf-post-window {
   width: min(580px, 94vw);
   max-height: min(700px, calc(100% - 24px));
-  background: #202020;
-  border: 1px solid #313131;
+  background: var(--bg-base);
+  border: 1px solid color-mix(in srgb, var(--accent) 5%, #313131);
   border-radius: 10px;
   overflow: hidden;
   padding: 0;
@@ -1751,7 +1789,7 @@ html.animations-off .sf-details > summary::before {
   height: 32px;
   border-radius: 3px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   display: block;
   image-rendering: pixelated;
 }
@@ -1869,7 +1907,7 @@ html.animations-off .sf-details > summary::before {
   height: 32px;
   border-radius: 3px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   flex-shrink: 0;
   image-rendering: pixelated;
 }
@@ -1986,7 +2024,7 @@ html.animations-off .sf-details > summary::before {
   height: 32px;
   border-radius: 3px;
   object-fit: cover;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
   flex-shrink: 0;
   image-rendering: pixelated;
 }
@@ -2261,7 +2299,7 @@ html.animations-off .sf-details > summary::before {
   border-radius: 4px;
   object-fit: cover;
   image-rendering: pixelated;
-  background: #363636;
+  background: color-mix(in srgb, var(--accent) 5%, #363636);
 }
 
 .sf-mention-card__name {
@@ -2334,4 +2372,31 @@ html.animations-off .sf-details > summary::before {
     padding-left: 0;
     padding-right: 0;
   }
+}
+
+/* Посты в модалке профиля: та же плоскость, без чужой рамки ленты */
+#msgr-profile-feed .sf-post {
+  background: #2b2d31;
+  border: 0;
+  border-radius: 10px;
+}
+
+#msgr-profile-feed .sf-post__name {
+  font-size: 14px;
+  line-height: 17px;
+}
+
+#msgr-profile-feed .sf-post__time {
+  font-size: 12px;
+  line-height: 15px;
+}
+
+#msgr-profile-feed .sf-post__body {
+  font-size: 14px;
+  line-height: 18px;
+}
+
+#msgr-profile-feed .sf-empty {
+  color: rgba(255, 255, 255, 0.45);
+  font-size: 13px;
 }

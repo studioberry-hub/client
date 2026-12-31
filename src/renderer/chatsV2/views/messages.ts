@@ -18,11 +18,14 @@ import {
   isImageName,
   isVideoName,
   parseTime,
+  plural,
   sameDay,
   sameId,
 } from '../util';
 import type { ConvKey, Message } from '../types';
+import { audioFileHtml } from '../audioPlayer';
 import { voiceMessageHtml } from '../voicePlayer';
+import { guildTagChipHtml, nicknameVerifyHtml } from '../social';
 
 export type FeedCtx = {
   key: ConvKey;
@@ -146,13 +149,13 @@ function attachmentHtml(m: Message): string {
   // GIF не леним и не крутим через transform: в Chromium от этого остаётся первый кадр.
   if (isGifAttachment(m, name) || /^image\//i.test(mime) || isImageName(name) || isImageName(m.attachment_url)) {
     const gif = isGifAttachment(m, name);
-    return `<div class="cv2-att is-img${gif ? ' is-gif' : ''}"><img src="${esc(url)}" alt="" loading="${gif ? 'eager' : 'lazy'}" data-act="lightbox" data-src="${esc(url)}" data-name="${esc(name)}" onerror="this.closest('.cv2-att').classList.add('is-broken')"></div>`;
+    return `<div class="cv2-att is-img${gif ? ' is-gif' : ''}"><img src="${esc(url)}" alt="" loading="eager" decoding="async" data-act="lightbox" data-src="${esc(url)}" data-name="${esc(name)}" onerror="this.closest('.cv2-att').classList.add('is-broken')"></div>`;
   }
   if (isVideoName(name)) {
     return `<button type="button" class="cv2-att is-video" data-act="video" data-src="${esc(url)}" data-name="${esc(name)}"><video src="${esc(url)}" preload="metadata" muted playsinline></video><span class="cv2-att__play" aria-hidden="true"></span></button>`;
   }
-  if (isAudioName(name)) {
-    return `<div class="cv2-att is-file"><span class="cv2-att__ico">${IC.file(26)}</span><span class="cv2-att__meta"><span class="cv2-att__name">${esc(name)}</span><audio src="${esc(url)}" controls preload="none"></audio></span></div>`;
+  if (isAudioName(name) || /^audio\//i.test(mime)) {
+    return audioFileHtml(url, name, String(m.id), IC.file(22), IC.download(16));
   }
   return `<div class="cv2-att is-file">
     <span class="cv2-att__ico">${IC.file(28)}</span>
@@ -177,7 +180,7 @@ function reactionsHtml(m: Message): string {
 // ===== Тулбар при наведении (как в референсе: ❤ | ✎ 📌 ☺ ↩ ↪ …) =====
 
 function toolbar(m: Message, ctx: FeedCtx): string {
-  if (m.pending || m.is_system) return '';
+  if (m.pending || m.is_system || m.deleted) return '';
   const mine = isMine(m);
   const canPin = ctx.kind !== 'channel' || ctx.moderator;
   return `<div class="cv2-tools" role="toolbar">
@@ -192,20 +195,33 @@ function toolbar(m: Message, ctx: FeedCtx): string {
   </div>`;
 }
 
-function replyHtml(m: Message): string {
+/** Время исходного сообщения: из цитаты или из уже загруженной ленты. */
+function replySourceTime(ctx: FeedCtx, r: NonNullable<Message['reply_to']>): string {
+  if (r.created_at) return r.created_at;
+  const hit = conv(ctx.key).list.find((item) => sameId(item.id, r.id));
+  return hit?.created_at || '';
+}
+
+function replyHtml(m: Message, ctx: FeedCtx): string {
   const r = m.reply_to;
   if (!r && !m.reply_to_id) return '';
-  if (!r) return `<div class="cv2-reply is-missing"><span class="cv2-reply__spine"></span><span class="cv2-reply__text">Исходное сообщение удалено</span></div>`;
-  const u = r.sender_id ? userOf(r.sender_id) : { username: r.sender_username || '?', avatar_url: r.sender_avatar_url, avatar_color: r.sender_avatar_color };
-  const name = r.sender_username || u.username;
-  const quote = stickerToken(r.text) ? 'Стикер' : String(r.text || '').replace(/\s+/g, ' ').slice(0, 140);
-  // Как в референсе: время ответа стоит в строке цитаты, а не рядом с именем
+  if (!r) return `<div class="cv2-reply is-missing"><span class="cv2-reply__spine"></span><span class="cv2-reply__quote"><span class="cv2-reply__text">Исходное сообщение удалено</span></span></div>`;
+  // Без sender_id эхо сервера теряло лицо: на долю секунды был локальный ответ, потом серый квадрат.
+  const byId = r.sender_id ? userOf(r.sender_id) : null;
+  const named = !byId?.avatar_url && r.sender_username ? userIdByName(r.sender_username) : null;
+  const u = byId || (named ? userOf(named) : null);
+  const name = r.sender_username || u?.username || '?';
+  const quote = r.deleted ? '' : stickerToken(r.text) ? 'Стикер' : String(r.text || '').replace(/\s+/g, ' ').slice(0, 140);
+  const srcAt = replySourceTime(ctx, r);
+  // Время исходного сообщения стоит сразу после текста превью, а не у правого края ленты.
   return `<div class="cv2-reply" data-act="jump" data-mid="${esc(r.id)}">
     <span class="cv2-reply__spine"></span>
-    ${avatarHtml(name, r.sender_avatar_url || u.avatar_url, r.sender_avatar_color || u.avatar_color, { size: 16 })}
-    <span class="cv2-reply__name">${esc(name)}</span>
-    <span class="cv2-reply__text">${esc(quote) || '<i>Вложение</i>'}</span>
-    <span class="cv2-msg__time" data-tip="${esc(fmtFullTime(m.created_at))}">${esc(fmtMsgTime(m.created_at))}</span>
+    <span class="cv2-reply__quote">
+      ${avatarHtml(name, u?.avatar_url || r.sender_avatar_url, u?.avatar_color || r.sender_avatar_color, { size: 16, uid: r.sender_id || named || undefined })}
+      <span class="cv2-reply__name">${esc(name)}</span>
+      <span class="cv2-reply__text">${r.deleted ? '<i>Сообщение удалено</i>' : esc(quote) || '<i>Вложение</i>'}</span>
+      ${srcAt ? `<span class="cv2-reply__time" data-tip="${esc(fmtFullTime(srcAt))}">${esc(fmtMsgTime(srcAt))}</span>` : ''}
+    </span>
   </div>`;
 }
 
@@ -272,6 +288,19 @@ function worldCard(m: Message, token = ''): string {
   return `<div class="cv2-embed is-world${stale ? ' is-stale' : ''}"><span class="cv2-embed__bar"></span><span class="cv2-embed__main"><span class="cv2-embed__kicker">Мир по сети</span><span class="cv2-embed__title">${esc(title)}</span>${desc ? `<span class="cv2-embed__desc">${esc(desc)}</span>` : ''}<span class="cv2-embed__actions">${join}${copy}</span></span></div>`;
 }
 
+/** Разметка сообщения. Если фильтр тегов съел весь текст, остаётся исходная строка. */
+function messageTextHtml(raw: string, ctx: FeedCtx): string {
+  const html = formatText(raw, {
+    myName: S.me.username,
+    mention: mentionName,
+    userByName: userIdByName,
+    channelAt: (name) => channelPing(ctx.roomId, name),
+  });
+  if (html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim()) return html;
+  const src = raw.trim();
+  return src ? `<p>${esc(src)}</p>` : '';
+}
+
 function editBox(m: Message): string {
   return `<div class="cv2-edit">
     <textarea class="cv2-edit__input" data-input="edit" rows="1">${esc(m.text)}</textarea>
@@ -279,11 +308,37 @@ function editBox(m: Message): string {
   </div>`;
 }
 
+/** Стрелка системного сообщения: зелёная на вход, красная на выход. */
+function systemArrow(out: boolean): string {
+  const d = out ? 'M13 8H4M7.2 4.6 3.6 8l3.6 3.4' : 'M3 8h9M8.8 4.6 12.4 8 8.8 11.4';
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="${d}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function systemName(name: unknown): string {
+  return `<b>${esc(String(name || 'Пользователь'))}</b>`;
+}
+
+/** Текст статуса из meta, иначе запасная строка с сервера. */
+function systemTextHtml(m: Message): string {
+  const meta = m.meta && typeof m.meta === 'object' ? m.meta : null;
+  const type = String(meta?.type || '');
+  const actor = systemName(meta?.actorName);
+  const target = systemName(meta?.targetName);
+  const group = meta?.scope === 'group';
+  if (type === 'member_add') return `${actor} добавил ${target} ${group ? 'в группу' : 'на сервер'}.`;
+  if (type === 'member_kick') return `${actor} выгнал ${target} ${group ? 'из группы' : 'из сервера'}.`;
+  if (type === 'member_leave') return `${target} покинул ${group ? 'группу' : 'сервер'}.`;
+  if (type === 'member_join') return group ? `${target} присоединился к группе.` : `${target} присоединился к серверу. Добро пожаловать!`;
+  return esc(m.text || '');
+}
+
 export function msgHtml(m: Message, prev: Message | undefined, ctx: FeedCtx, fresh = false): string {
   if (m.is_system) {
-    return `<div class="cv2-msg is-system ${fresh ? 'is-new' : ''}" data-mid="${esc(m.id)}">
-      <span class="cv2-msg__sysico">${IC.chevronRight(14)}</span>
-      <span class="cv2-msg__systext">${formatText(m.text)}</span>
+    const type = String(m.meta?.type || '');
+    const out = type === 'member_leave' || type === 'member_kick';
+    return `<div class="cv2-msg is-system ${out ? 'is-out' : 'is-in'} ${fresh ? 'is-new' : ''}" data-mid="${esc(m.id)}">
+      <span class="cv2-msg__sysico">${systemArrow(out)}</span>
+      <span class="cv2-msg__systext">${systemTextHtml(m)}</span>
       <span class="cv2-msg__time" data-tip="${esc(fmtFullTime(m.created_at))}">${esc(fmtMsgTime(m.created_at))}</span>
     </div>`;
   }
@@ -303,19 +358,28 @@ export function msgHtml(m: Message, prev: Message | undefined, ctx: FeedCtx, fre
     cards.server ? embedCard('Сервер', cards.serverName || cards.server, cards.server, `server:${cards.server}`) : '',
     cards.buildId ? embedCard('Сборка', cards.buildName || 'Сборка', 'Открыть в лаунчере', `build:${cards.buildId}`) : '',
   ].join('');
-  const stickerId = stickerToken(m.text);
-  const visible = cards.clean && !(m.attachment_url && m.text === m.attachment_name) && !world;
-  const body = editing
-    ? editBox(m)
-    : stickerId
-      ? `<div class="cv2-sticker" data-sticker="${esc(stickerId)}"></div>`
-      : `${shares}${
-          visible
-            ? `<div class="cv2-msg__text ${isEmojiOnly(cards.clean) ? 'is-jumbo' : ''}">${formatText(cards.clean, { myName: S.me.username, mention: mentionName, userByName: userIdByName, channelAt: (name) => channelPing(ctx.roomId, name) })}${
-                m.edited_at ? '<span class="cv2-msg__edited" data-tip="Изменено">(изменено)</span>' : ''
-              }</div>`
-            : ''
-        }`;
+  const stickerId = !m.deleted ? stickerToken(m.text) : null;
+  const captionHidden = Boolean(m.attachment_url && m.text === m.attachment_name);
+  const visible = Boolean(cards.clean) && !captionHidden && !world && !m.deleted;
+  let body = m.deleted
+    ? '<div class="cv2-msg__text is-deleted">Сообщение удалено</div>'
+    : editing
+      ? editBox(m)
+      : stickerId
+        ? `<div class="cv2-sticker" data-sticker="${esc(stickerId)}"></div>`
+        : `${shares}${
+            visible
+              ? `<div class="cv2-msg__text ${isEmojiOnly(cards.clean) ? 'is-jumbo' : ''}">${messageTextHtml(cards.clean, ctx)}${
+                  m.edited_at ? '<span class="cv2-msg__edited" data-tip="Изменено">(изменено)</span>' : ''
+                }</div>`
+              : ''
+          }`;
+  const attachment = m.deleted ? '' : attachmentHtml(m);
+  // Подпись спрятана из-за файла, а файл не собрался — иначе строка снова пустая.
+  if (!m.deleted && !editing && !stickerId && !body.replace(/<[^>]+>/g, '').trim() && !attachment) {
+    const fallback = (cards.clean || m.attachment_name || '').trim();
+    if (fallback) body = `<div class="cv2-msg__text">${messageTextHtml(fallback, ctx)}</div>`;
+  }
   const d = parseTime(m.created_at);
   const cls = [
     'cv2-msg',
@@ -325,32 +389,37 @@ export function msgHtml(m: Message, prev: Message | undefined, ctx: FeedCtx, fre
     m.failed ? 'is-failed' : '',
     editing ? 'is-editing' : '',
     m.is_pinned ? 'is-pinned' : '',
+    m.deleted ? 'is-deleted' : '',
     fresh ? 'is-new' : '',
   ]
     .filter(Boolean)
     .join(' ');
   return `<div class="${cls}" data-mid="${esc(m.id)}" data-ctx="msg">
-    ${head ? replyHtml(m) : ''}
+    ${head ? replyHtml(m, ctx) : ''}
     <div class="cv2-msg__row">
       <div class="cv2-msg__gutter">${
         head
-          ? `<button type="button" class="cv2-msg__ava" data-act="user" data-uid="${m.sender_id ?? ''}">${avatarHtml(name, avaUrl, avaColor, { size: 40 })}</button>`
+          ? `<button type="button" class="cv2-msg__ava" data-act="user" data-uid="${m.sender_id ?? ''}">${avatarHtml(name, avaUrl, avaColor, { size: 40, uid: m.sender_id ?? undefined })}</button>`
           : `<span class="cv2-msg__hm" data-tip="${esc(fmtFullTime(m.created_at))}">${d ? hm(d) : ''}</span>`
       }</div>
       <div class="cv2-msg__main">
         ${
           head
             ? `<div class="cv2-msg__head"><button type="button" class="cv2-msg__name" data-act="user" data-uid="${m.sender_id ?? ''}"${nameTint ? ` style="--name-tint:${esc(nameTint)}"` : ''}>${esc(name)}</button>${
+                m.sender_id != null ? nicknameVerifyHtml(m.sender_id, ctx.roomId) : ''
+              }${
+                m.sender_id != null ? guildTagChipHtml(m.sender_id) : ''
+              }${
                 userOf(m.sender_id).bot ? botBadge() : ''
               }${
                 m.as_channel_post ? '<span class="cv2-tag">КАНАЛ</span>' : ''
-              }${m.reply_to ? '' : `<span class="cv2-msg__time" data-tip="${esc(fmtFullTime(m.created_at))}">${esc(fmtMsgTime(m.created_at))}</span>`}${
+              }<span class="cv2-msg__time" data-tip="${esc(fmtFullTime(m.created_at))}">${esc(fmtMsgTime(m.created_at))}</span>${
                 m.is_pinned ? `<span class="cv2-msg__pin" data-tip="Закреплено">${IC.pin(12)}</span>` : ''
               }</div>`
             : ''
         }
         ${body}
-        ${attachmentHtml(m)}
+        ${attachment}
         ${m.failed ? `<div class="cv2-msg__fail">Не отправлено. <a data-act="msg-retry" data-mid="${esc(m.id)}">Повторить</a> · <a data-act="msg-discard" data-mid="${esc(m.id)}">Удалить</a></div>` : ''}
         ${reactionsHtml(m)}
       </div>
@@ -360,7 +429,12 @@ export function msgHtml(m: Message, prev: Message | undefined, ctx: FeedCtx, fre
 }
 
 function dayDivider(d: Date): string {
-  return `<div class="cv2-divider"><span>${esc(fmtDayDivider(d))}</span></div>`;
+  return `<div class="cv2-divider is-day"><span>${esc(fmtDayDivider(d))}</span></div>`;
+}
+
+/** Разделитель нужен у первого сообщения дня, в том числе у начала загруженной истории. */
+function dayChanged(d: Date | null, prev: Date | null): boolean {
+  return Boolean(d && (!prev || !sameDay(d, prev)));
 }
 
 /** Полная лента беседы (при открытии/догрузке истории). */
@@ -377,8 +451,8 @@ export function renderFeed(ctx: FeedCtx): string {
     const d = parseTime(m.created_at);
     const pd = prev ? parseTime(prev.created_at) : null;
     let p = prev;
-    // Над первым сообщением разделителя нет (как в референсе) — только на смене дня
-    if (d && pd && !sameDay(d, pd)) {
+    // Сегодня, вчера и более ранние дни не идут одной кучей: у каждого дня свой разделитель.
+    if (dayChanged(d, pd) && d) {
       out.push(dayDivider(d));
       p = undefined;
     }
@@ -404,8 +478,44 @@ export function renderFeed(ctx: FeedCtx): string {
 export function appendHtml(ctx: FeedCtx, m: Message, prev: Message | undefined): string {
   const d = parseTime(m.created_at);
   const pd = prev ? parseTime(prev.created_at) : null;
-  if (d && pd && !sameDay(d, pd)) return dayDivider(d) + msgHtml(m, undefined, ctx, true);
+  if (dayChanged(d, pd) && d) return dayDivider(d) + msgHtml(m, undefined, ctx, true);
   return msgHtml(m, prev, ctx, true);
+}
+
+/** Пачка старых сообщений для вставки сверху. Уже показанные узлы не пересобираем. */
+export function olderHtml(
+  ctx: FeedCtx,
+  older: Message[],
+  next: Message | undefined,
+): { html: string; nextHead: boolean } {
+  const c = conv(ctx.key);
+  const out: string[] = [];
+  let prev: Message | undefined;
+  for (const m of older) {
+    const d = parseTime(m.created_at);
+    const pd = prev ? parseTime(prev.created_at) : null;
+    let p = prev;
+    if (dayChanged(d, pd) && d) {
+      out.push(dayDivider(d));
+      p = undefined;
+    }
+    if (c.unreadFrom != null && sameId(m.id, c.unreadFrom)) {
+      out.push('<div class="cv2-divider is-new"><span>Новые</span></div>');
+      p = undefined;
+    }
+    out.push(msgHtml(m, p, ctx));
+    prev = m;
+  }
+  let nextPrev = prev;
+  if (next && prev) {
+    const d = parseTime(next.created_at);
+    const pd = parseTime(prev.created_at);
+    if (d && pd && !sameDay(d, pd)) {
+      out.push(dayDivider(d));
+      nextPrev = undefined;
+    }
+  }
+  return { html: out.join(''), nextHead: next ? startsGroup(next, nextPrev) : true };
 }
 
 const tintCache = new Map<string, string>();
@@ -462,11 +572,11 @@ export function typingHtml(key: ConvKey): string {
   const now = Date.now();
   const names = map ? [...map.entries()].filter(([, until]) => until > now).map(([uid]) => userOf(uid).username) : [];
   if (!names.length) return '';
+  // Один человек — имя; несколько — число и русское склонение «пользователь/печатает».
+  const n = names.length;
   const text =
-    names.length === 1
-      ? `<b>${esc(names[0])}</b> печатает…`
-      : names.length === 2
-        ? `<b>${esc(names[0])}</b> и <b>${esc(names[1])}</b> печатают…`
-        : 'Несколько человек печатают…';
-  return `<span class="cv2-typing__dots"><i></i><i></i><i></i></span><span>${text}</span>`;
+    n === 1
+      ? `<b>${esc(names[0])}</b> печатает`
+      : `${n} ${plural(n, 'пользователь', 'пользователя', 'пользователей')} ${plural(n, 'печатает', 'печатают', 'печатают')}`;
+  return `<span>${text}</span><span class="cv2-typing__dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
 }

@@ -255,3 +255,40 @@ export function getAdoptedWatch(): { buildId: string; pid: number } | null {
   if (adoptedPid == null || !adoptedBuildId) return null;
   return { buildId: adoptedBuildId, pid: adoptedPid };
 }
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Сначала просим окно закрыться, затем снимаем дерево, если процесс ещё жив. */
+async function killProcessTree(pid: number): Promise<boolean> {
+  if (!isPidAlive(pid)) return false;
+  if (process.platform === 'win32') {
+    await execFileAsync('taskkill', ['/PID', String(pid), '/T'], { windowsHide: true, timeout: 8000 }).catch(() => undefined);
+    await wait(1200);
+    if (isPidAlive(pid)) {
+      await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }).catch(() => undefined);
+    }
+    return !isPidAlive(pid);
+  }
+  try { process.kill(pid, 'SIGTERM'); } catch { /* уже завершился */ }
+  await wait(1200);
+  if (isPidAlive(pid)) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* уже завершился */ }
+  }
+  return !isPidAlive(pid);
+}
+
+/** Завершить java этой сборки. Чужие процессы не трогаем: cmdline должен содержать инстанс. */
+export async function stopJavaForBuild(buildId: string): Promise<number> {
+  const slug = sanitizeBuildId(buildId);
+  if (!slug) return 0;
+  const root = instanceRootFor(slug);
+  const procs = await listJavaProcesses();
+  const hits = procs.filter((p) => cmdMatchesInstance(p.cmd, root));
+  let killed = 0;
+  for (const proc of hits) {
+    if (await killProcessTree(proc.pid)) killed += 1;
+  }
+  return killed;
+}

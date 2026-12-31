@@ -83,10 +83,21 @@ export function isDownloadCancelled(err: unknown): boolean {
 
 const activeControllers = new Set<AbortController>();
 let cancelRequested = false;
+let downloadsPaused = false;
 
 /** Новая операция пользователя: предыдущая отмена больше не действует. */
 export function armDownloads(): void {
   cancelRequested = false;
+  downloadsPaused = false;
+}
+
+/** Пауза не рвёт сокет: тело ответа просто не читается, пока флаг не снят. */
+export function pauseActiveDownloads(): void {
+  downloadsPaused = true;
+}
+
+export function resumeActiveDownloads(): void {
+  downloadsPaused = false;
 }
 
 /**
@@ -95,6 +106,7 @@ export function armDownloads(): void {
  */
 export function cancelActiveDownloads(): boolean {
   const had = activeControllers.size > 0;
+  downloadsPaused = false;
   cancelRequested = true;
   for (const controller of activeControllers) {
     try { controller.abort(); } catch { /* ignore */ }
@@ -282,20 +294,36 @@ async function streamToFile(
   let lastTick = 0;
 
   const stallTimer = setTimeout(() => {
-    if (!cancelRequested) controller.abort();
+    if (!cancelRequested && !downloadsPaused) controller.abort();
   }, STALL_TIMEOUT_MS);
+  // На паузе байты не приходят, иначе сторож принял бы тишину за обрыв.
+  const stallWatch = setInterval(() => {
+    if (downloadsPaused) stallTimer.refresh();
+  }, 1000);
 
   const meter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
-      received += chunk.length;
-      hash?.update(chunk);
-      stallTimer.refresh();
-      const now = Date.now();
-      if (options.onProgress && now - lastTick >= PROGRESS_INTERVAL_MS) {
-        lastTick = now;
-        options.onProgress(received, total);
-      }
-      cb(null, chunk);
+      const flush = () => {
+        if (cancelRequested) {
+          cb(new DownloadCancelledError());
+          return;
+        }
+        if (downloadsPaused) {
+          stallTimer.refresh();
+          setTimeout(flush, 150);
+          return;
+        }
+        received += chunk.length;
+        hash?.update(chunk);
+        stallTimer.refresh();
+        const now = Date.now();
+        if (options.onProgress && now - lastTick >= PROGRESS_INTERVAL_MS) {
+          lastTick = now;
+          options.onProgress(received, total);
+        }
+        cb(null, chunk);
+      };
+      flush();
     },
   });
 
@@ -306,13 +334,19 @@ async function streamToFile(
       fs.createWriteStream(tmpPath),
     );
 
-    // Апстрим объявил размер, но прислал меньше — соединение оборвали на середине.
-    if (total > 0 && received !== total) {
-      throw new Error(`Загрузка оборвана: получено ${received} из ${total} байт`);
-    }
     if (hash) {
       const digest = hash.digest('hex');
-      if (digest !== options.sha1) throw new Error('Контрольная сумма файла не совпала');
+      if (digest.toLowerCase() !== String(options.sha1 || '').toLowerCase()) {
+        throw new Error('Контрольная сумма файла не совпала');
+      }
+    }
+    // Content-Length бывает сжатым, а тело fetch уже распаковал: больше заявленного — норма.
+    // Меньше и заявленного, и ожидаемого размера — обрыв на середине.
+    const expected = Number(options.expectedSize) || 0;
+    const shortOfHeader = headerSize > 0 && received < headerSize;
+    const shortOfExpected = expected > 0 && received < expected;
+    if (received <= 0 || (shortOfHeader && shortOfExpected) || (shortOfHeader && expected <= 0) || (shortOfExpected && headerSize <= 0)) {
+      throw new Error(`Загрузка оборвана: получено ${received} из ${expected || headerSize || total} байт`);
     }
     await fs.promises.rename(tmpPath, destPath);
   } catch (err) {
@@ -321,6 +355,7 @@ async function streamToFile(
     throw err;
   } finally {
     clearTimeout(stallTimer);
+    clearInterval(stallWatch);
     activeControllers.delete(controller);
   }
 

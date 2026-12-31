@@ -19,9 +19,13 @@ import { initSocialFeed, loadSocialFeed, fetchUserSocialPosts, renderUserPostsHt
 import { bindZoomableImages, closeImageViewer, openImageViewer } from './image-viewer';
 import { bindPlayableVideos, closeVideoViewer, isDirectVideoUrl, openVideoViewer } from './video-player';
 import { initUiSfx, playStatusCue, playToastCue, setUiSfxEnabled } from './ui-sfx';
+import { fixedPx, uiZoom, visualPx } from './ui-zoom';
+import { EmoteClipAnimation, emoteFromUser, type EmoteEntry } from './emote-clip';
+import { mountCommunitySkins, refreshCommunitySkins } from './community-skins';
 import { hiddenListingAddrs, undefinedListingEntries } from './hostedServers';
 import { initGamepad, refreshGamepadLabels, setGamepadLook, syncGamepadColor, takeGamepadLaunch } from './gamepad';
 import { closeAccountStage, openAccountStage } from './account-stage';
+import { initProjectCream } from './project-cream';
 import { askUAgent, mountUAgent, setUAgentRemoteConfirm, setUAgentTelegram } from './uagent/mount';
 import {
   askAiConfirmBatch,
@@ -198,6 +202,7 @@ interface ElectronAPI {
   windowMinimize: () => void;
   windowMaximize: () => void;
   windowClose: () => void;
+  creamDevtools?: (on: boolean) => void;
   getPlatformInfo: () => { platform: string; nodeVersion: string };
   launch: (config: any) => Promise<{ success: boolean; error?: string; errorKey?: string }>;
   detectRunningGame?: () => Promise<{
@@ -210,6 +215,7 @@ interface ElectronAPI {
     pid?: number;
     startedAt?: number;
   }>;
+  stopGame?: (buildId: string) => Promise<{ ok: boolean; error?: string }>;
   authOffline: (username: string) => Promise<{ name: string; uuid: string; type: string }>;
   authMicrosoft: () => Promise<{ name: string; uuid: string; type: string }>;
   authEly: () => Promise<any>;
@@ -233,11 +239,15 @@ interface ElectronAPI {
   removeServer: (id: string) => Promise<any>;
   serverStatus: (ip: string) => Promise<any>;
   voiceRelayRtt: (host: string) => Promise<number | null>;
+  regionRtt?: () => Promise<{ moscow?: number | null; europe?: number | null }>;
+  probeRtt?: (hosts: string[]) => Promise<Array<number | null>>;
   fetchServerCatalog: (force?: boolean) => Promise<any[]>;
   fetchServerDetail: (source: string, id: string) => Promise<any>;
   fetchServerHistory: (projectId: string, serverId: string, period: string) => Promise<any>;
   getSkinData: (uuid: string, serverUrl?: string) => Promise<{ skinUrl: string | null; capeUrl: string | null } | null>;
   fetchSkinImage: (url: string) => Promise<string | null>;
+  profileLinkPage?: (url: string) => Promise<{ url: string; html: string } | null>;
+  profileLinkImage?: (url: string) => Promise<string | null>;
   getElyWornSkin: (nickname: string, force?: boolean) => Promise<string | null>;
   saveSkin: (skin: {
     id: string;
@@ -258,6 +268,8 @@ interface ElectronAPI {
     rateLimited?: boolean;
     /** Открыть страницу смены скина (Ely.by), если API недоступен */
     openWeb?: string;
+    /** Обновлённый аккаунт, если перед сменой плаща пришлось обновить токен */
+    account?: any;
   }>;
   listProfileCosmetics: (account: any) => Promise<{ success: boolean; skins?: any[]; capes?: any[]; account?: any; error?: string }>;
   switchAccountCape: (account: any, capeId: string | null) => Promise<{ success: boolean; capes?: any[]; error?: string }>;
@@ -266,6 +278,10 @@ interface ElectronAPI {
   getModrinthVersions: (projectId: string) => Promise<any[]>;
   downloadMod: (projectId: string, versionId?: string) => Promise<{ success: boolean; filename?: string; error?: string; buildCreated?: boolean; build?: any }>;
   cancelDownloads: () => Promise<{ ok: boolean }>;
+  pauseDownloads: () => Promise<{ ok: boolean }>;
+  resumeDownloads: () => Promise<{ ok: boolean }>;
+  listEmotes: () => Promise<Array<{ id: string; name: string; author?: string; document?: unknown }>>;
+  searchCommunitySkins: (query: string, cursor?: string) => Promise<{ ok?: boolean; code?: string; items?: Array<{ name: string; profile: string; texture: string }>; next?: string | null }>;
   installMod: (buildId: string, projectId: string, versionId?: string, contentType?: string, options?: { force?: boolean; skipDeps?: boolean; installOptional?: boolean }) => Promise<{
     success: boolean;
     name?: string;
@@ -374,6 +390,7 @@ interface ElectronAPI {
   onJavaProgress: (callback: (data: any) => void) => () => void;
   getCrashReport: (buildId: string) => Promise<string | null>;
   getAppVersion: () => Promise<string>;
+  getRustVersion?: () => Promise<string>;
   bugsAuthPreview?: (id: string) => Promise<{
     ok: boolean;
     site?: string;
@@ -590,6 +607,8 @@ interface ElectronAPI {
   edgePinned?: boolean;
   onEdgeChanged?: (callback: (base: string) => void) => () => void;
   adoptEdge?: (base: string) => void;
+  getConnectionRoute?: () => Promise<'ru' | 'eu'>;
+  setConnectionRoute?: (route: 'ru' | 'eu') => Promise<'ru' | 'eu'>;
 }
 
 const api = (window as unknown as { electronAPI?: ElectronAPI }).electronAPI;
@@ -613,11 +632,28 @@ if (!api?.edgePinned) {
 api?.onEdgeChanged?.((base) => publishEdge(base));
 
 const ELY_AUTH_SERVER = 'https://authserver.ely.by';
+const ELY_ACCOUNT_LOGIN = 'https://account.ely.by/login';
 
 // ===== Иконки Modrinth =====
 // cdn.modrinth.com у части российских провайдеров недоступен, поэтому картинки
 // каталога и сборок грузятся через прокси на нашем сервере. Чужие хосты и
 // локальные пути catalogImageUrl отдаёт без изменений.
+
+// Пачка иконок каталога иногда обрывается на одном хосте. Повтор через паузу
+// забирает ту же картинку, которую первый запрос не успел.
+document.addEventListener('error', (ev) => {
+  const img = ev.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const src = img.currentSrc || img.src;
+  if (!src.includes('/api/catalog/image')) return;
+  const n = Number(img.dataset.retry || '0');
+  if (n >= 2) return;
+  img.dataset.retry = String(n + 1);
+  img.removeAttribute('src');
+  window.setTimeout(() => {
+    img.src = src;
+  }, 400 * (n + 1));
+}, true);
 
 /** Адрес иконки сборки: пресет из ассетов, картинка Modrinth или свой файл. */
 function buildIconSrc(icon: string): string {
@@ -725,9 +761,12 @@ setInterval(() => {
 
 let currentLang = 'ru';
 let dict: Record<string, string> = {};
+let dictReady = false;
 
-function tr(key: string, params?: Record<string, string | number>): string {
-  let text = dict[key] || key;
+function tr(key: string, params?: Record<string, unknown>): string {
+  // До словаря ключ не попадает в textContent: в HTML уже лежит русский текст.
+  let text = dict[key];
+  if (text == null) text = dictReady ? key : '';
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       text = text.split(`{${k}}`).join(String(v));
@@ -736,14 +775,15 @@ function tr(key: string, params?: Record<string, string | number>): string {
   return text;
 }
 
-function t(key: string, params?: Record<string, string | number>): string {
+function t(key: string, params?: Record<string, unknown>): string {
   return tr(key, params);
 }
 
 function applyStaticI18n(): void {
+  if (!dictReady) return;
   document.querySelectorAll<HTMLElement>('[data-i18n]').forEach(el => {
     const key = el.getAttribute('data-i18n');
-    if (!key) return;
+    if (!key || !(key in dict)) return;
     const translated = tr(key);
     const nested = el.querySelector<HTMLElement>('.ai-scenario__title, [data-i18n-target]');
     if (nested) {
@@ -760,13 +800,18 @@ function applyStaticI18n(): void {
   });
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-i18n-ph], [data-i18n-placeholder]').forEach(el => {
     const key = el.getAttribute('data-i18n-ph') || el.getAttribute('data-i18n-placeholder') || '';
+    if (!(key in dict)) return;
     el.placeholder = tr(key);
   });
   document.querySelectorAll<HTMLElement>('[data-i18n-title]').forEach(el => {
-    el.title = tr(el.getAttribute('data-i18n-title') || '');
+    const key = el.getAttribute('data-i18n-title') || '';
+    if (!(key in dict)) return;
+    el.title = tr(key);
   });
   document.querySelectorAll<HTMLElement>('[data-i18n-html]').forEach(el => {
-    el.innerHTML = tr(el.getAttribute('data-i18n-html') || '');
+    const key = el.getAttribute('data-i18n-html') || '';
+    if (!(key in dict)) return;
+    el.innerHTML = tr(key);
   });
   syncSidebarCollapseText();
   initGamepad((key) => t(key));
@@ -797,6 +842,7 @@ async function setLang(lang: string): Promise<void> {
 
   const prevNewsLang = newsApiLang();
   dict = json;
+  dictReady = true;
   currentLang = resolvedLang;
   api?.setLanguage?.(currentLang);
   applyStaticI18n();
@@ -825,6 +871,7 @@ function refreshAllDynamicText(): void {
   if (ramSlider && ramLabel) ramLabel.textContent = ramSlider.value + t('common.mb');
   const aboutVer = document.getElementById('about-version');
   if (aboutVer && appVersion) aboutVer.textContent = `${t('about.version')} ${appVersion}`;
+  paintWallpaperPicker();
   if (aiInited) {
     renderAiEmptyScenarios(getAiUiHost());
     renderAiSessionList();
@@ -840,7 +887,7 @@ document.getElementById('btn-close')?.addEventListener('click', () => api?.windo
 
 /* ===== TAB SWITCHING ===== */
 
-function switchTab(target: string): void {
+function switchTab(target: string, source?: HTMLElement | null): void {
   if (!target) return;
   if (target === 'ai') {
     if (!isAiFeatureEnabled()) {
@@ -860,9 +907,11 @@ function switchTab(target: string): void {
       return;
     }
   }
-  tabs.forEach(t => t.classList.remove('active'));
-  tabViews.forEach(v => v.classList.remove('active'));
-  const tabBtn = document.querySelector<HTMLElement>(`.tab-btn[data-tab="${target}"]`);
+  document.querySelectorAll<HTMLElement>('#tab-panel .tab-btn').forEach((t) => t.classList.remove('active'));
+  document.querySelectorAll<HTMLElement>('.tab-view').forEach((v) => v.classList.remove('active'));
+  const tabBtn = source?.classList.contains('tab-btn')
+    ? source
+    : document.querySelector<HTMLElement>(`#tab-panel .tab-btn[data-tab="${target}"]`);
   if (tabBtn) tabBtn.classList.add('active');
   const targetView = document.getElementById(`tab-${target}`);
   if (targetView) targetView.classList.add('active');
@@ -870,7 +919,9 @@ function switchTab(target: string): void {
   pushPresence(target);
   setSkinViewerPaused(target !== 'skins');
   syncWallpaper(target);
-  if (target === 'skins') void ensureSkinTab();
+  if (target === 'skins') {
+    void ensureSkinTab().then(() => scheduleSkinViewerFit());
+  }
   if (target === 'mods') void ensureModsCatalog();
   if (target === 'servers') void loadServerCatalog();
   if (target === 'builds') void refreshExternalLaunchers();
@@ -916,7 +967,9 @@ let homeWallPlaying = false;
 function syncWallpaper(activeTab?: string): void {
   const tab = activeTab ?? presenceTab;
   if (!wallpaperStart || !wallpaperStop) return;
-  const visible = tab === 'home' && !document.hidden && document.visibilityState === 'visible';
+  const settingsOpen = !document.getElementById('modal-settings')?.classList.contains('hidden');
+  // Пока открыты настройки, ролик главной и blur под полупрозрачной подложкой не крутим.
+  const visible = tab === 'home' && !document.hidden && document.visibilityState === 'visible' && !settingsOpen;
   if (visible) {
     wallpaperStart();
   } else {
@@ -1055,18 +1108,23 @@ async function refreshAccountUiAvatar(skinDataUrl: string): Promise<void> {
     );
     if (rowImg) {
       const small = await drawSkinHeadAvatar(skinDataUrl, 32);
-      if (small) {
-        rowImg.src = small;
-        rowImg.style.display = 'block';
-        rowImg.dataset.fallback = '';
-      }
+      if (small) revealAccountFace(rowImg, small);
     }
   }
+}
+
+/** Офлайн — только голова Steve. Чужой uiAvatarDataUrl сюда не подставляем. */
+function accountRecordOffline(acc: any): boolean {
+  const type = String(acc?.meta?.type || acc?.type || '');
+  if (type === 'msa' || type === 'yggdrasil') return false;
+  if (type === 'crack' || type === 'offline') return true;
+  return !type && Boolean(acc?.username || acc?.name);
 }
 
 /** Голова аккаунта из реальной текстуры (Mojang / Ely), без кэша mc-heads */
 async function resolveAccountHeadAvatar(acc: any): Promise<string | null> {
   if (!acc) return null;
+  if (accountRecordOffline(acc)) return steveHeadDataUrl(32);
   // Уже отрисованная голова после смены скина в лаунчере
   if (acc.uiAvatarDataUrl && String(acc.uiAvatarDataUrl).startsWith('data:')) {
     return acc.uiAvatarDataUrl;
@@ -1177,13 +1235,10 @@ function pushPresence(screen?: string): void {
   })();
 }
 
-const tabs = document.querySelectorAll<HTMLElement>('.tab-btn');
-const tabViews = document.querySelectorAll<HTMLElement>('.tab-view');
-
-tabs.forEach(tab => {
-  tab.addEventListener('click', () => {
-    switchTab(tab.getAttribute('data-tab') || '');
-  });
+document.getElementById('tab-panel')?.addEventListener('click', (event) => {
+  const tab = (event.target as HTMLElement | null)?.closest<HTMLElement>('.tab-btn');
+  if (!tab || !tab.closest('#tab-panel')) return;
+  switchTab(tab.getAttribute('data-tab') || '', tab);
 });
 
 // ===== Сворачивание бокового меню =====
@@ -1213,6 +1268,8 @@ function setSidebarCollapsed(collapsed: boolean): void {
   localStorage.setItem(SIDEBAR_COLLAPSE_KEY, collapsed ? '1' : '0');
   if (!collapsed) hideSidebarTip();
   syncSidebarCollapseText();
+  // Чат пересчитывает колонки и во время анимации ширины, и после неё.
+  window.dispatchEvent(new Event('uclient-sidebar-toggle'));
 }
 
 document.getElementById('sidebar-collapse')?.addEventListener('click', () => {
@@ -1304,12 +1361,12 @@ function showSidebarTip(host: HTMLElement): void {
   const same = sidebarTipTarget === host && tip.classList.contains('is-open');
   sidebarTipTarget = host;
   const rect = host.getBoundingClientRect();
-  const height = tip.offsetHeight;
+  const height = visualPx(tip.offsetHeight);
   const top = Math.max(8, rect.top + (rect.height - height) / 2);
   // Карточки и аккаунт уже панели, разделы — на всю ширину. Отступ один: от края меню.
   const panelRight = host.closest('#tab-panel')?.getBoundingClientRect().right ?? rect.right;
-  tip.style.left = `${Math.round(panelRight + 4)}px`;
-  tip.style.top = `${Math.round(top)}px`;
+  tip.style.left = `${Math.round(fixedPx(panelRight + 4))}px`;
+  tip.style.top = `${Math.round(fixedPx(top))}px`;
   tip.classList.add('is-open');
   // Смена раздела не снимает класс, поэтому CSS-переход не стартует повторно
   if (!same && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -1367,9 +1424,16 @@ function openAccountPopup(): void {
   if (accountArrow) accountArrow.classList.add('open');
   void accountPopup.offsetWidth;
   accountPopup.classList.add('open');
+  document.getElementById('acc-popup-switch')?.classList.remove('is-open');
+  void paintAccountCard();
 }
 
 function closeAccountPopup(): void {
+  if (accountCardViewer && !accountCardViewer.disposed) {
+    try { accountCardViewer.dispose(); } catch { /* холст закроется вместе с попапом */ }
+  }
+  accountCardViewer = null;
+  accountCardSkin = '';
   accountPopup.classList.remove('open');
   if (accountArrow) accountArrow.classList.remove('open');
   void accountPopup.offsetWidth;
@@ -1399,6 +1463,32 @@ document.addEventListener('click', () => {
 accountPopup.addEventListener('click', (e) => e.stopPropagation());
 
 const accAddBtn = document.getElementById('acc-popup-add');
+document.getElementById('acc-popup-pick')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  document.getElementById('acc-popup-switch')?.classList.toggle('is-open');
+});
+document.getElementById('acc-card-customize')?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  closeAccountPopup();
+  // Вкладка чатов называется messenger: switchTab('chats') снимал active и закрывал раздел.
+  if (presenceTab !== 'messenger') switchTab('messenger');
+  await ensureMessengerTab(true);
+  const ownId = await currentMessengerUserId();
+  if (ownId) await openProfileByUserId(ownId, true);
+});
+document.getElementById('acc-card-logout')?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const uuid = currentAccount?.uuid;
+  if (!uuid || !api?.removeAccount) return;
+  const ok = await confirmAction('Выйти из текущего аккаунта?');
+  if (!ok) return;
+  await api.removeAccount(uuid);
+  const remaining = api.loadAccounts ? await api.loadAccounts() : [];
+  if (remaining.length) await selectAccount(remaining[remaining.length - 1]);
+  else showNoAccountState();
+  closeAccountPopup();
+  void renderSavedAccounts();
+});
 
 const accSteps = ['acc-step-pick', 'acc-step-ms', 'acc-step-ely', 'acc-step-offline'];
 const accNextBtn = document.getElementById('acc-modal-next') as HTMLButtonElement | null;
@@ -1470,6 +1560,21 @@ function stageUuidKey(value: unknown): string {
 
 let stageMessengerUser: { id?: string; username?: string; uuid?: string } | null = null;
 let stageMessengerGate: Promise<{ id?: string; username?: string; uuid?: string } | null> | null = null;
+
+/** Id мессенджера текущего аккаунта лаунчера, а не чужой закэшированной сессии. */
+async function currentMessengerUserId(): Promise<string> {
+  const name = String(currentAccount?.username || '').trim();
+  if (name && api?.messengerRequest) {
+    try {
+      const res = await api.messengerRequest({ path: '/social/users/lookup', query: { username: name } });
+      const id = String(res?.data?.user?.id || '');
+      if (id) return id;
+    } catch { /* ниже сверка с сессией */ }
+  }
+  const user = await ensureStageMessenger();
+  if (user?.id && name && String(user.username || '').toLowerCase() === name.toLowerCase()) return String(user.id);
+  return '';
+}
 
 /** Сессия мессенджера нужна lookup и /friends: без токена оба счётчика остаются нулями. */
 async function ensureStageMessenger(): Promise<{ id?: string; username?: string; uuid?: string } | null> {
@@ -1764,6 +1869,8 @@ function applyAccountTypeLabel(): void {
 function applyAccount(account: any): void {
   const type = account.meta?.type || account.type || 'offline';
   currentAccount = { ...account, username: account.name };
+  stageMessengerUser = null;
+  stageMessengerGate = null;
   const nicknameEl = document.querySelector('.account-nickname');
   if (nicknameEl) nicknameEl.textContent = account.name;
   applyAccountTypeLabel();
@@ -1771,15 +1878,13 @@ function applyAccount(account: any): void {
   const popupNicknameEl = document.querySelector('.account-popup-current-name');
   if (popupNicknameEl) popupNicknameEl.textContent = account.name;
 
+  // Кнопка и селектор берут одну и ту же уже декодированную голову.
+  void paintActiveAccountFace(account);
+
   if (type !== 'crack' && type !== 'offline' && account.uuid) {
     const uuid = account.uuid.replace(/-/g, '');
     const isEly = account.meta?.type === 'yggdrasil';
-    const avatar = accountAvatarSources(account);
     // У Ely в skinUrl лежит лист текстуры. Голову подставит загрузка скина ниже.
-    if (!isEly) {
-      setSkinImage('.account-skin-img', '.account-skin-placeholder', avatar.primary, avatar.fallback);
-      setSkinImage('.account-popup-skin-img', '.account-popup-skin-placeholder', avatar.primary, avatar.fallback);
-    }
     updateNameType(account.name, isEly ? t('acc.ely') : t('acc.license'));
     if (api?.getSkinData) {
       api.getSkinData(uuid, isEly ? ELY_AUTH_SERVER : undefined).then(async data => {
@@ -1827,8 +1932,6 @@ function applyAccount(account: any): void {
       });
     }
   } else {
-    setSkinImage('.account-skin-img', '.account-skin-placeholder', '');
-    setSkinImage('.account-popup-skin-img', '.account-popup-skin-placeholder', '');
     updateNameType(account.name || t('acc.none'), t('acc.offline'));
     void applyOfflineSteveSkin();
   }
@@ -1895,10 +1998,29 @@ function showNoAccountState(): void {
   pushPresence();
 }
 
-/**
- * Показывает картинку аккаунта с резервным адресом: `fallbackUrl` пробуется
- * один раз, если основной адрес (обычно наш прокси) не загрузился.
- */
+/** Картинка каркаса не отдаётся в бюджет: uc-held прячет её через opacity 0. */
+function pinAccountFace(img: HTMLImageElement): void {
+  img.dataset.ucKeep = '1';
+  img.classList.remove('uc-held');
+  img.removeAttribute('data-uc-src');
+}
+
+/** Показать уже декодированную голову и убрать SVG-силуэт, если он ещё в слоте. */
+function revealAccountFace(img: HTMLImageElement, url: string): void {
+  pinAccountFace(img);
+  img.dataset.fallback = '';
+  const show = () => {
+    img.style.display = 'block';
+    img.classList.add('is-on');
+    img.classList.remove('uc-held');
+    img.parentElement?.querySelector('svg')?.remove();
+  };
+  img.onload = () => show();
+  img.src = url;
+  if (img.complete && img.naturalWidth > 0) show();
+}
+
+/** Картинка аккаунта: запасной адрес пробуется один раз, если основной не открылся. */
 function setSkinImage(
   imgSelector: string,
   placeholderSelector: string,
@@ -1909,8 +2031,11 @@ function setSkinImage(
   const placeholder = document.querySelector<HTMLElement>(placeholderSelector);
   if (!img || !placeholder) return;
   const wrap = img.closest?.('.account-skin') as HTMLElement | null;
+  pinAccountFace(img);
   if (!url) {
     img.style.display = 'none';
+    img.classList.remove('is-on');
+    img.removeAttribute('src');
     placeholder.style.display = '';
     if (wrap) wrap.classList.remove('loading');
     return;
@@ -1919,6 +2044,8 @@ function setSkinImage(
   let pending = fallbackUrl && fallbackUrl !== url ? fallbackUrl : '';
   img.onload = () => {
     img.style.display = '';
+    img.classList.add('is-on');
+    img.classList.remove('uc-held');
     placeholder.style.display = 'none';
     if (wrap) wrap.classList.remove('loading');
   };
@@ -1930,10 +2057,54 @@ function setSkinImage(
       return;
     }
     img.style.display = 'none';
+    img.classList.remove('is-on');
     placeholder.style.display = '';
     if (wrap) wrap.classList.remove('loading');
   };
   img.src = url;
+  if (img.complete && img.naturalWidth > 0) img.onload?.(new Event('load'));
+}
+
+/**
+ * Кнопка активного аккаунта. Удалённый src на ещё скрытом img забирает
+ * image-budget (класс uc-held), и глобальное opacity: 0 оставляет серый слот.
+ * Сюда попадает та же data:-голова, что и в строку селектора.
+ */
+async function paintActiveAccountFace(account: any): Promise<void> {
+  const uuid = String(account?.uuid || '');
+  const img = document.querySelector<HTMLImageElement>('.account-skin-img');
+  const placeholder = document.querySelector<HTMLElement>('.account-skin-placeholder');
+  const wrap = img?.closest('.account-skin') as HTMLElement | null;
+  if (img) {
+    pinAccountFace(img);
+    const shown = img.getAttribute('src') || '';
+    if (shown.startsWith('data:') && img.naturalWidth > 0) {
+      img.style.display = '';
+      img.classList.add('is-on');
+      if (placeholder) placeholder.style.display = 'none';
+    }
+  }
+  const offline = accountRecordOffline(account);
+  if (placeholder && offline) placeholder.style.display = 'none';
+  if (wrap && !(img?.classList.contains('is-on') && !img.classList.contains('uc-held') && img.getAttribute('src'))) {
+    wrap.classList.add('loading');
+  }
+  const head = await resolveAccountHeadAvatar(account);
+  if (uuid && String(currentAccount?.uuid || '') !== uuid) return;
+  if (head) {
+    currentAccount = { ...currentAccount, uiAvatarDataUrl: head };
+    setSkinImage('.account-skin-img', '.account-skin-placeholder', head);
+    setSkinImage('.account-popup-skin-img', '.account-popup-skin-placeholder', head);
+    return;
+  }
+  const sources = offline ? null : accountAvatarSources(account);
+  if (sources?.primary) {
+    setSkinImage('.account-skin-img', '.account-skin-placeholder', sources.primary, sources.fallback);
+    setSkinImage('.account-popup-skin-img', '.account-popup-skin-placeholder', sources.primary, sources.fallback);
+    return;
+  }
+  if (placeholder) placeholder.style.display = '';
+  if (wrap) wrap.classList.remove('loading');
 }
 
 /* ===== TYPES ===== */
@@ -2077,17 +2248,10 @@ function rebuildBuildVersionOptions(): void {
   select.querySelectorAll('option[data-dynamic]').forEach((node) => node.remove());
   menu?.querySelectorAll('[data-dynamic]').forEach((node) => node.remove());
 
-  const staticLatest = [
-    { id: 'latest_release', group: 'release' as McVersionGroup, label: t('be.latestRelease') },
-    { id: 'latest_snapshot', group: 'snapshot' as McVersionGroup, label: t('be.latestSnapshot') },
-  ];
-  for (const item of staticLatest) {
-    const opt = select.querySelector(`option[value="${item.id}"]`) as HTMLOptionElement | null;
-    const menuOpt = menu?.querySelector<HTMLElement>(`.stngs-select-opt[data-value="${item.id}"]`);
-    const show = filters[item.group];
-    if (opt) opt.hidden = !show;
-    if (menuOpt) menuOpt.style.display = show ? '' : 'none';
-  }
+  const snapshotOpt = select.querySelector('option[value="latest_snapshot"]') as HTMLOptionElement | null;
+  const snapshotMenu = menu?.querySelector<HTMLElement>('.stngs-select-opt[data-value="latest_snapshot"]');
+  if (snapshotOpt) snapshotOpt.hidden = !filters.snapshot;
+  if (snapshotMenu) snapshotMenu.style.display = filters.snapshot ? '' : 'none';
 
   const grouped = new Map<McVersionGroup, string[]>();
   for (const group of MC_VERSION_GROUPS) grouped.set(group, []);
@@ -2096,30 +2260,34 @@ function rebuildBuildVersionOptions(): void {
     if (!filters[group]) continue;
     grouped.get(group)?.push(v.id);
   }
-  if (selected && selected !== 'latest_release' && selected !== 'latest_snapshot') {
-    const known = mcVersionCatalog.find((v) => v.id === selected);
+  const wanted = selected === 'latest_release'
+    ? (grouped.get('release')?.[0] || '')
+    : selected;
+  if (wanted && wanted !== 'latest_snapshot') {
+    const known = mcVersionCatalog.find((v) => v.id === wanted);
     if (known) {
       const group = classifyMcVersion(known.id, known.type);
       const list = grouped.get(group);
-      if (list && !list.includes(selected)) list.unshift(selected);
+      if (list && !list.includes(wanted)) list.unshift(wanted);
     }
   }
 
+  // Без заголовков групп: свежая версия стоит первой строкой списка.
   for (const group of MC_VERSION_GROUPS) {
-    const ids = grouped.get(group) || [];
-    if (!ids.length || !menu) continue;
-    const label = document.createElement('div');
-    label.className = 'stngs-select-label';
-    label.setAttribute('data-dynamic', '1');
-    label.textContent = versionGroupLabel(group);
-    menu.appendChild(label);
-    for (const id of ids) appendBuildVersionOption(id, id);
+    for (const id of grouped.get(group) || []) appendBuildVersionOption(id, id);
   }
-  const selectedOpt = Array.from(select.options).find((o) => o.value === selected);
-  if (selectedOpt && !selectedOpt.hidden) select.value = selected;
-  else if (filters.release) select.value = 'latest_release';
+  const selectedOpt = Array.from(select.options).find((o) => o.value === wanted);
+  if (selectedOpt && !selectedOpt.hidden) select.value = wanted;
+  else {
+    const first = Array.from(select.options).find((o) => !o.hidden && o.value && o.value !== 'latest_snapshot');
+    if (first) select.value = first.value;
+  }
   versionsPopulated = mcVersionCatalog.length > 0;
   syncBuildVersionUI();
+  const loaderSelect = document.getElementById('modal-build-loader') as HTMLSelectElement | null;
+  if (loaderSelect && loaderSelect.value !== 'vanilla' && select.value && select.value !== 'latest_release') {
+    populateLoaderVersions(loaderSelect.value, select.value);
+  }
 }
 
 /** Подгружает список версий MC в селект сборки; при пустом ответе можно повторить */
@@ -2166,10 +2334,31 @@ const BUILD_COLORS = ['#7BD4B7', '#FF6B6B', '#4ECDC4', '#FFD93D', '#70ADDF', '#C
 let savedSkins: any[] = [];
 let savedMods: any[] = [];
 
+let downloadPaintTimer = 0;
+let downloadPaintLatest: any = null;
+
 function setupDownloadProgress(): void {
   if (!api?.onDownloadProgress) return;
   api.onDownloadProgress((data: any) => {
-    syncTaskFromDownload(data);
+    // Прогресс приходит пачками. Карточку задач перерисовываем не чаще пяти раз в секунду.
+    if (data?.type === 'progress') {
+      downloadPaintLatest = data;
+      if (!downloadPaintTimer) {
+        downloadPaintTimer = window.setTimeout(() => {
+          downloadPaintTimer = 0;
+          const latest = downloadPaintLatest;
+          downloadPaintLatest = null;
+          if (latest) syncTaskFromDownload(latest);
+        }, 200);
+      }
+    } else {
+      if (downloadPaintTimer) {
+        window.clearTimeout(downloadPaintTimer);
+        downloadPaintTimer = 0;
+        downloadPaintLatest = null;
+      }
+      syncTaskFromDownload(data);
+    }
     if (data.type === 'start') {
       pushConsoleLog(t('log.downloadStart', { file: data.filename, size: formatSizeGlobal(data.size || 0) }));
     } else if (data.type === 'done') {
@@ -2206,7 +2395,16 @@ function openConsoleLog(): void {
 
 document.getElementById('tb-tasks-clear')?.addEventListener('click', (e) => {
   e.stopPropagation();
-  clearAllLauncherTasks();
+  for (const [id, task] of [...launcherTasks]) {
+    if (task.settled) launcherTasks.delete(id);
+  }
+  renderLauncherTasks();
+});
+
+document.getElementById('tb-tasks-net')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setTasksMenuOpen(false);
+  openNetCheck();
 });
 
 /* ── Краш сборки ── */
@@ -2518,6 +2716,16 @@ function formatSizeGlobal(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
+// Одна строка объёма в карточке: крупные загрузки в МБ, без переноса «MB».
+function formatTaskVolume(received: number, total: number): string {
+  const mb = 1024 * 1024;
+  if (total >= mb) {
+    const fmt = (value: number) => (value >= 10 ? value.toFixed(0) : value.toFixed(1));
+    return `${fmt(received / mb)} / ${fmt(total / mb)} MB`;
+  }
+  return `${formatSizeGlobal(received)} / ${formatSizeGlobal(total)}`;
+}
+
 function formatPlaytime(seconds: number = 0): string {
   if (seconds < 0) seconds = 0;
   if (seconds < 60) return t('time.sec', { n: seconds });
@@ -2530,7 +2738,7 @@ function formatPlaytime(seconds: number = 0): string {
 // ===== Активные задачи в titlebar =====
 // Процент пишется только когда в событии есть реальные total/received или счётчик файлов.
 
-type TaskTone = 'success' | 'error' | 'info' | 'chat' | 'download';
+type TaskTone = 'success' | 'error' | 'info' | 'chat' | 'download' | 'cancelled';
 
 interface LauncherTask {
   id: string;
@@ -2543,39 +2751,281 @@ interface LauncherTask {
   tone?: TaskTone;
   /** Запись истории: не исчезает сама и не крутит полоску на кнопке. */
   settled?: boolean;
+  received?: number;
+  totalBytes?: number;
+  speedBps?: number;
+  filesDone?: number;
+  filesTotal?: number;
+  filename?: string;
+  paused?: boolean;
+  startedAt?: number;
+  stageId?: string;
+  /** Пункты, которые эта задача уже проходила. */
+  visited?: string;
 }
 
 const launcherTasks = new Map<string, LauncherTask>();
+let downloadsPaused = false;
+
+const TASK_STAGE_ORDER = ['mods', 'packs', 'assets', 'files', 'check'] as const;
+
+function stageFromPath(file: string): string {
+  const text = String(file || '').replace(/\\/g, '/').toLowerCase();
+  if (text.includes('resourcepacks/') || text.includes('shaderpacks/') || text.includes('datapacks/')) return 'packs';
+  if (text.includes('mods/')) return 'mods';
+  return '';
+}
+
+function taskStageId(key: string, fileType?: string, fileName?: string): string {
+  const fromPath = stageFromPath(fileName || '');
+  if (fromPath) return fromPath;
+  const type = String(fileType || '').trim().toLowerCase();
+  if (type === 'asset') return 'assets';
+  if (type === 'library' || type === 'native' || type === 'other' || type === 'config') return 'files';
+  const text = String(key || '').toLowerCase();
+  if (text.includes('shader') || text.includes('datapack') || text.includes('resourcepack')) return 'packs';
+  if (text.includes('loader') || text.includes('dep') || text.includes('packfile')) return 'mods';
+  if (text.includes('clean') || text.includes('check') || text.includes('hash')) return 'check';
+  return '';
+}
+
+/** Установка сборки держит одну карточку, пока не закроется. Иначе это запуск без модпака. */
+function pipelineTaskId(prefer: 'launch' | 'install' = 'install'): 'launch' | 'install' {
+  const install = launcherTasks.get('install');
+  if (install && !install.settled) return 'install';
+  const launch = launcherTasks.get('launch');
+  if (launch && !launch.settled) return 'launch';
+  return prefer;
+}
+
+/** Прогресс игры не заводит вторую карточку поверх незакрытой установки. */
+function foldPipelineCards(): void {
+  const install = launcherTasks.get('install');
+  const launch = launcherTasks.get('launch');
+  if (!install || install.settled || !launch || launch.settled) return;
+  const seen = new Set(`${install.visited || ''},${launch.visited || ''}`.split(',').filter(Boolean));
+  install.visited = [...seen].join(',');
+  if (!install.stageId && launch.stageId) install.stageId = launch.stageId;
+  launcherTasks.delete('launch');
+}
+
+function dropStrayDownloads(keep: string): void {
+  for (const id of ['download', 'download-batch']) {
+    if (id !== keep) launcherTasks.delete(id);
+  }
+}
+
+// Доля фазы: закрытые файлы плюс кусок текущего. Сумма байт — только для всей пачки игры.
+function pipelineFraction(input: {
+  filesDone?: number;
+  filesTotal?: number;
+  fileReceived?: number;
+  fileTotal?: number;
+  batchReceived?: number;
+  batchTotal?: number;
+}): number {
+  const batchTotal = Number(input.batchTotal) || 0;
+  if (batchTotal > 0) {
+    return Math.min(1, Math.max(0, (Number(input.batchReceived) || 0) / batchTotal));
+  }
+  const filesTotal = Number(input.filesTotal) || 0;
+  const filesDone = Math.max(0, Number(input.filesDone) || 0);
+  const fileTotal = Number(input.fileTotal) || 0;
+  const fileFrac = fileTotal > 0 && input.fileReceived != null
+    ? Math.min(1, Math.max(0, Number(input.fileReceived) / fileTotal))
+    : 0;
+  if (filesTotal > 0) return Math.min(1, (filesDone + fileFrac) / filesTotal);
+  return fileFrac;
+}
+
+/** Первая доля полоски — моды и файлы сборки, хвост — ресурсы и файлы игры. */
+const PIPELINE_PACK_HEAD = 45;
+
+function pipelineHasPack(prev: LauncherTask | undefined, stageId: string): boolean {
+  if (stageId === 'mods' || stageId === 'packs') return true;
+  const seen = String(prev?.visited || '').split(',');
+  return seen.includes('mods') || seen.includes('packs');
+}
+
+function jobPercent(prev: LauncherTask | undefined, stageId: string, fraction: number): number {
+  const frac = Math.min(1, Math.max(0, fraction));
+  const game = stageId === 'assets' || stageId === 'files' || stageId === 'check';
+  const pack = pipelineHasPack(prev, stageId);
+  const raw = pack && game
+    ? PIPELINE_PACK_HEAD + frac * (100 - PIPELINE_PACK_HEAD)
+    : pack
+      ? frac * PIPELINE_PACK_HEAD
+      : frac * 100;
+  const rounded = Math.min(100, Math.max(0, Math.round(raw)));
+  const prevP = prev?.percent;
+  if (prevP != null && Number.isFinite(prevP) && rounded < prevP) return prevP;
+  return rounded;
+}
+
+// Процент по всей пачке: байты всего job или (завершённые файлы + доля текущего).
+function taskPipelinePercent(input: {
+  batchReceived?: number;
+  batchTotal?: number;
+  filesIndex?: number;
+  filesTotal?: number;
+  received?: number;
+  total?: number;
+  prevPercent?: number | null;
+}): number | null {
+  const batchTotal = Number(input.batchTotal) || 0;
+  const batchReceived = Number(input.batchReceived) || 0;
+  if (batchTotal > 0) {
+    return Math.min(100, Math.round((batchReceived / batchTotal) * 100));
+  }
+  const filesTotal = Number(input.filesTotal) || 0;
+  if (filesTotal > 0) {
+    const idx = Number(input.filesIndex);
+    const completed = Number.isFinite(idx) && idx > 0 ? idx - 1 : 0;
+    const fileTotal = Number(input.total) || 0;
+    const fileFrac = fileTotal > 0 && input.received != null
+      ? Math.min(1, Math.max(0, Number(input.received) / fileTotal))
+      : 0;
+    return Math.min(100, Math.round(((completed + fileFrac) / filesTotal) * 100));
+  }
+  const fileTotal = Number(input.total) || 0;
+  if (fileTotal > 0 && input.received != null) {
+    return Math.min(100, Math.round((Number(input.received) / fileTotal) * 100));
+  }
+  if (input.prevPercent != null && Number.isFinite(input.prevPercent)) return input.prevPercent;
+  return null;
+}
+
+function taskBatchVolume(task: LauncherTask | undefined, fileTotal: number): boolean {
+  return Boolean(task?.filesTotal && task.totalBytes && fileTotal > 0 && task.totalBytes > fileTotal);
+}
+
+function formatEta(seconds: number): string {
+  const left = Math.max(0, Math.round(seconds));
+  if (left < 60) return t('time.sec', { n: left });
+  const minutes = Math.floor(left / 60);
+  if (minutes < 60) return t('time.min', { m: minutes, s: left % 60 });
+  return t('time.hour', { h: Math.floor(minutes / 60), m: minutes % 60 });
+}
 const launcherTaskTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const taskSeen = new Set<string>();
 const taskUnseen = new Set<string>();
 let tasksLeaveLock = false;
 
-const TASK_ICON_INFO =
-  '<svg class="tb-task__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="#3b82f6"/><path fill="#fff" d="M6.4 4.6a.7.7 0 0 1 1.08-.58l5 3.4a.7.7 0 0 1 0 1.16l-5 3.4A.7.7 0 0 1 6.4 11.4V4.6Z"/></svg>';
-const TASK_ICON_ERROR =
-  '<svg class="tb-task__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="#ef4444"/><path fill="#fff" d="M5.2 5.2a.7.7 0 0 1 1 0L8 6.99l1.8-1.8a.7.7 0 1 1 1 1L9 8l1.8 1.8a.7.7 0 1 1-1 1L8 9.01l-1.8 1.8a.7.7 0 1 1-1-1L6.99 8 5.2 6.2a.7.7 0 0 1 0-1Z"/></svg>';
-const TASK_ICON_OK =
-  '<svg class="tb-task__icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="#22c55e"/><path fill="#fff" stroke="#fff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" d="M4.8 8.2 6.9 10.3 11.2 5.8"/></svg>';
-const TASK_ICON_CHAT =
-  '<svg class="tb-task__icon" viewBox="0 0 16 16" aria-hidden="true"><path fill="rgba(255,255,255,0.72)" d="M3 3.2h10a1 1 0 0 1 1 1v6.1a1 1 0 0 1-1 1H7.1L4.2 13.6V11.3H3a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z"/></svg>';
 const TASK_ICON_CLOSE =
   '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z" fill="currentColor"/><path d="M1.06066 12C0.474874 12 0 11.5251 0 10.9393C0 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 0 10.9393 0C11.5251 0 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z" fill="currentColor"/></svg>';
 
-function taskToneClass(task: LauncherTask): string {
-  if (task.tone === 'error') return ' is-error';
-  if (task.tone === 'success') return ' is-success';
-  if (task.tone === 'chat') return ' is-chat';
-  if (task.tone === 'download' && !task.settled) return ' is-download';
-  return ' is-info';
+const TASK_KIND_ICON: Record<'done' | 'warning' | 'error', string> = {
+  done: '../../assets/newTasksV2/done.svg',
+  warning: '../../assets/newTasksV2/warning.svg',
+  error: '../../assets/newTasksV2/critical-error.svg',
+};
+const TASK_ICON_PROGRESS =
+  '<svg class="tc-card__icon tc-card__icon--spin" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-dasharray="22 14"/></svg>';
+
+function taskKind(task: LauncherTask): 'progress' | 'done' | 'warning' | 'error' {
+  if (!task.settled && task.tone !== 'error') return 'progress';
+  if (task.tone === 'error') return 'error';
+  if (task.tone === 'success') return 'done';
+  return 'warning';
 }
 
-function taskIcon(task: LauncherTask): string {
-  if (task.tone === 'error') return TASK_ICON_ERROR;
-  if (task.tone === 'success') return TASK_ICON_OK;
-  if (task.tone === 'chat') return TASK_ICON_CHAT;
-  if (task.tone === 'download' && !task.settled) return '';
-  return TASK_ICON_INFO;
+function taskKindIcon(kind: 'progress' | 'done' | 'warning' | 'error'): string {
+  if (kind === 'progress') return TASK_ICON_PROGRESS;
+  return `<img class="tc-card__icon" src="${TASK_KIND_ICON[kind]}" alt="" width="16" height="16">`;
+}
+
+function taskFileLabel(name: string): string {
+  const text = String(name || '').replace(/\\/g, '/');
+  const slash = text.lastIndexOf('/');
+  return slash >= 0 ? text.slice(slash + 1) : text;
+}
+
+function taskCloseButton(id: string, mode: 'cancel' | 'dismiss'): string {
+  const attr = mode === 'cancel' ? 'data-task-cancel' : 'data-task-dismiss';
+  const label = mode === 'cancel' ? t('tasks.cancel') : t('tasks.clear');
+  return `<button type="button" class="tc-card__x" ${attr}="${escapeHtml(id)}" aria-label="${escapeHtml(label)}">${TASK_ICON_CLOSE}</button>`;
+}
+
+function renderTaskStages(task: LauncherTask): string {
+  const stageNow = task.stageId || '';
+  const visited = new Set(String(task.visited || '').split(',').filter(Boolean));
+  if (!stageNow && visited.size === 0) return '';
+  const stageIndex = TASK_STAGE_ORDER.indexOf(stageNow as typeof TASK_STAGE_ORDER[number]);
+  const stageLabels: Record<string, string> = {
+    assets: t('tasks.stageAssets'),
+    files: t('tasks.stageFiles'),
+    mods: t('tasks.stageMods'),
+    packs: t('tasks.stagePacks'),
+    check: t('tasks.stageCheck'),
+  };
+  const items = TASK_STAGE_ORDER.map((id, index) => {
+    const state = id === stageNow ? 'current' : visited.has(id) && (stageIndex < 0 || index < stageIndex) ? 'done' : 'wait';
+    const stateText = state === 'done'
+      ? t('tasks.done')
+      : state === 'current'
+        ? (task.paused ? t('tasks.paused') : t('tasks.now'))
+        : t('tasks.waiting');
+    return `<li class="tc-stage is-${state}"><span class="tc-stage__name">${escapeHtml(stageLabels[id])}</span><span class="tc-stage__state">${escapeHtml(stateText)}</span></li>`;
+  }).join('');
+  return `<ul class="tc-stages">${items}</ul>`;
+}
+
+function renderTaskCard(task: LauncherTask): string {
+  const kind = taskKind(task);
+  const known = task.percent != null && Number.isFinite(task.percent);
+  const width = known ? Math.max(0, Math.min(100, Number(task.percent))) : 0;
+  const remaining = (task.totalBytes || 0) - (task.received || 0);
+  const eta = !task.paused && task.speedBps && task.speedBps > 1 && remaining > 0
+    ? t('tasks.eta', { text: formatEta(remaining / task.speedBps) })
+    : '';
+  const file = taskFileLabel(task.filename || '');
+  const now = task.paused
+    ? (file ? `${t('tasks.paused')} · ${file}` : t('tasks.paused'))
+    : file
+      ? `${t('tasks.now')}: ${file}`
+      : (task.stage || '');
+  const bits = [
+    task.filesTotal ? `${task.filesDone || 0}/${task.filesTotal}` : '',
+    task.totalBytes ? formatTaskVolume(task.received || 0, task.totalBytes) : task.received ? formatSizeGlobal(task.received) : '',
+    task.paused ? '0 B/s' : task.speedBps ? formatSpeedGlobal(task.speedBps) : '',
+    eta,
+  ].filter(Boolean);
+  const canPause = Boolean(task.cancellable || task.filesTotal || task.totalBytes);
+  const pauseLabel = task.paused ? t('tasks.resume') : t('tasks.pause');
+  return `<article class="tc-card is-${kind}${task.paused ? ' is-paused' : ''}" data-task-id="${escapeHtml(task.id)}">
+    <div class="tc-card__row">
+      ${taskKindIcon(kind)}
+      <div class="tc-card__main">
+        <div class="tc-card__top">
+          <span class="tc-card__title">${escapeHtml(task.title)}</span>
+          ${known ? `<span class="tc-card__pct">${Math.round(width)}%</span>` : ''}
+          ${canPause ? `<button type="button" class="tc-pause" data-task-pause="${escapeHtml(task.id)}">${escapeHtml(pauseLabel)}</button>` : ''}
+          ${task.cancellable ? taskCloseButton(task.id, 'cancel') : ''}
+        </div>
+        <div class="tc-bar"><div class="tc-bar__fill${known ? '' : ' is-indet'}"${known ? ` style="width:${width}%"` : ''}></div></div>
+        ${now ? `<div class="tc-card__now">${escapeHtml(now)}</div>` : ''}
+        ${bits.length ? `<div class="tc-card__meta">${bits.map((bit) => `<span>${escapeHtml(bit)}</span>`).join('')}</div>` : ''}
+        ${renderTaskStages(task)}
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderArchiveCard(task: LauncherTask): string {
+  const kind = taskKind(task);
+  const status = task.tone === 'cancelled'
+    ? t('tasks.cancelled')
+    : (task.detail || task.stage || t('tasks.done'));
+  return `<article class="tc-card tc-card--archive is-${kind}" data-task-id="${escapeHtml(task.id)}">
+    <div class="tc-card__row">
+      ${taskKindIcon(kind)}
+      <div class="tc-card__main">
+        <span class="tc-card__title">${escapeHtml(task.title)}</span>
+        <div class="tc-card__status">${escapeHtml(status)}</div>
+      </div>
+      ${taskCloseButton(task.id, 'dismiss')}
+    </div>
+  </article>`;
 }
 
 function renderLauncherTasks(): void {
@@ -2591,47 +3041,51 @@ function renderLauncherTasks(): void {
   }
   paintTasksButton();
   if (!list) return;
-  if (launcherTasks.size === 0) {
+  const active = [...launcherTasks.values()].filter((task) => !task.settled);
+  const recent = [...launcherTasks.values()].filter((task) => task.settled);
+  if (active.length === 0 && recent.length === 0) {
     list.innerHTML = `<div class="tb-tasks-empty">${escapeHtml(t('tasks.empty'))}</div>`;
-    taskSeen.clear();
     return;
   }
-  const groups = new Map<string, LauncherTask[]>();
-  for (const task of launcherTasks.values()) {
-    const key = task.title || t('tasks.download');
-    const bucket = groups.get(key);
-    if (bucket) bucket.push(task);
-    else groups.set(key, [task]);
+  const cards = active.map(renderTaskCard).join('');
+  const rows = recent.map(renderArchiveCard).join('');
+  if (active.length && recent.length) {
+    list.innerHTML = `<section class="tc-section"><h3 class="tc-section__title">${escapeHtml(t('tasks.current'))}</h3>${cards}</section><section class="tc-section tc-section--archive tc-section--split"><h3 class="tc-section__title">${escapeHtml(t('tasks.archive'))}</h3>${rows}</section>`;
+    return;
   }
-  const fresh = new Set<string>();
-  list.innerHTML = [...groups.entries()].map(([title, tasks]) => {
-    const rows = tasks.map((task) => {
-      const known = !task.settled && task.percent != null && Number.isFinite(task.percent);
-      const width = known ? Math.max(0, Math.min(100, Number(task.percent))) : 0;
-      const showTrack = !task.settled && (known || task.tone === 'download' || task.percent === null && !task.tone);
-      const enter = taskSeen.has(task.id) ? '' : ' is-enter';
-      fresh.add(task.id);
-      const closeBtn = task.cancellable
-        ? `<button type="button" class="tb-task__cancel" data-task-cancel="${escapeHtml(task.id)}" aria-label="${escapeHtml(t('tasks.cancel'))}">${TASK_ICON_CLOSE}</button>`
-        : task.settled
-          ? `<button type="button" class="tb-task__dismiss" data-task-dismiss="${escapeHtml(task.id)}" aria-label="${escapeHtml(t('tasks.clear'))}">${TASK_ICON_CLOSE}</button>`
-          : '';
-      return `<article class="tb-task${taskToneClass(task)}${enter}" data-task-id="${escapeHtml(task.id)}">
-        ${taskIcon(task)}
-        <div class="tb-task__main">
-          <div class="tb-task__top">
-            <span class="tb-task__stage">${escapeHtml(task.stage)}</span>
-            <span class="tb-task__actions">${known ? `<span class="tb-task__pct">${Math.round(width)}%</span>` : ''}${closeBtn}</span>
-          </div>
-          ${showTrack ? `<div class="tb-task__track"><div class="tb-task__fill${known ? '' : ' is-indet'}"${known ? ` style="width:${width}%"` : ''}></div></div>` : ''}
-          ${task.detail ? `<div class="tb-task__detail">${escapeHtml(task.detail)}</div>` : ''}
-        </div>
-      </article>`;
-    }).join('');
-    return `<section class="tb-task-group"><div class="tb-task-group__title">${escapeHtml(title)}</div>${rows}</section>`;
-  }).join('');
-  taskSeen.clear();
-  fresh.forEach((id) => taskSeen.add(id));
+  // Когда активных задач нет, подпись «Архив» только шумит: список и так из выполненных.
+  if (recent.length) {
+    list.innerHTML = `<section class="tc-section tc-section--archive">${rows}</section>`;
+    return;
+  }
+  list.innerHTML = cards;
+}
+
+/** Последнее состояние полосы панели задач. undefined — ещё не слали. */
+let trayProgressSent: string | undefined;
+
+/** Тот же процент, что на полоске задач. null снимает полосу с кнопки окна. */
+function reportTrayProgress(tasks: LauncherTask[]): void {
+  const known = tasks.filter((task) => task.percent != null && Number.isFinite(task.percent));
+  const percent = tasks.length === 0
+    ? null
+    : known.length === 0
+      ? -1
+      : Math.round(Math.max(0, Math.min(100, known.reduce((sum, task) => sum + Number(task.percent), 0) / known.length)));
+  const state = tasks.length === 0
+    ? null
+    : tasks.some((task) => task.tone === 'error')
+      ? 'error'
+      : tasks.every((task) => task.paused)
+        ? 'paused'
+        : percent != null && percent < 0
+          ? 'busy'
+          : null;
+  const mark = `${percent}:${state ?? ''}`;
+  if (mark === trayProgressSent) return;
+  trayProgressSent = mark;
+  const host = (window as unknown as { chrome?: { webview?: { postMessage: (msg: string) => void } } }).chrome?.webview;
+  host?.postMessage(JSON.stringify({ op: 'send', channel: 'tray:progress', args: [{ percent, state }] }));
 }
 
 /** Сводка всех задач на полоске кнопки: средний процент, либо бегунок, если размера нет. */
@@ -2639,8 +3093,9 @@ function paintTasksButton(): void {
   const bar = document.getElementById('tb-tasks-bar');
   const fill = document.getElementById('tb-tasks-bar-fill');
   const btn = document.getElementById('tb-tasks-btn');
-  if (!bar || !fill) return;
   const tasks = [...launcherTasks.values()].filter((task) => !task.settled);
+  reportTrayProgress(tasks);
+  if (!bar || !fill) return;
   btn?.classList.toggle('is-busy', tasks.length > 0);
   if (tasks.length === 0) {
     bar.hidden = true;
@@ -2670,6 +3125,21 @@ function upsertLauncherTask(task: LauncherTask): void {
   if (pending) {
     clearTimeout(pending);
     launcherTaskTimers.delete(task.id);
+  }
+  const prev = launcherTasks.get(task.id);
+  if (!task.settled) {
+    task.startedAt = task.startedAt || prev?.startedAt || Date.now();
+    task.received = task.received ?? prev?.received;
+    task.totalBytes = task.totalBytes ?? prev?.totalBytes;
+    task.speedBps = task.speedBps ?? prev?.speedBps;
+    task.filesDone = task.filesDone ?? prev?.filesDone;
+    task.filesTotal = task.filesTotal ?? prev?.filesTotal;
+    task.filename = task.filename || prev?.filename;
+    if (!task.stageId) task.stageId = prev?.stageId;
+    const seen = new Set(String(prev?.visited || '').split(',').filter(Boolean));
+    if (task.stageId) seen.add(task.stageId);
+    task.visited = [...seen].join(',');
+    if (downloadsPaused) task.paused = true;
   }
   const menuOpen = document.getElementById('tb-tasks-menu')?.classList.contains('is-open');
   if (!launcherTasks.has(task.id) && !menuOpen) taskUnseen.add(task.id);
@@ -2702,13 +3172,26 @@ function finishLauncherTask(id: string, _delay = 900): void {
   taskSeen.delete(id);
   taskUnseen.delete(id);
   const histId = `hist-${Date.now().toString(36)}-${id.replace(/[^\w.-]+/g, '')}`;
-  const tone = task.tone === 'error' ? 'error' : task.tone === 'chat' ? 'chat' : task.tone === 'info' ? 'info' : 'success';
+  const tone = task.tone === 'error'
+    ? 'error'
+    : task.tone === 'cancelled'
+      ? 'cancelled'
+      : task.tone === 'chat'
+        ? 'chat'
+        : task.tone === 'info'
+          ? 'info'
+          : 'success';
+  const elapsed = task.startedAt ? Math.max(1, Math.round((Date.now() - task.startedAt) / 1000)) : 0;
+  const size = task.totalBytes || task.received || 0;
+  const history = size > 0 ? `${formatSizeGlobal(size)} · ${formatEta(elapsed)}` : task.detail;
   launcherTasks.set(histId, {
     ...task,
     id: histId,
     settled: true,
     cancellable: false,
+    paused: false,
     tone,
+    detail: history || task.stage,
     percent: tone === 'error' ? task.percent : task.percent ?? 100,
   });
   if (!document.getElementById('tb-tasks-menu')?.classList.contains('is-open')) taskUnseen.add(histId);
@@ -2733,7 +3216,7 @@ function dismissLauncherTask(id: string): void {
 }
 
 function clearAllLauncherTasks(): void {
-  const nodes = Array.from(document.querySelectorAll<HTMLElement>('#tb-tasks-list .tb-task'));
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>('#tb-tasks-list .tc-card'));
   const wipe = () => {
     if (!tasksLeaveLock && launcherTasks.size === 0) return;
     tasksLeaveLock = false;
@@ -2784,6 +3267,15 @@ window.addEventListener('uclient-task', (event) => {
     cancellable: detail.cancellable,
     tone: detail.tone,
     settled: detail.settled,
+    received: detail.received,
+    totalBytes: detail.totalBytes,
+    speedBps: detail.speedBps,
+    filesDone: detail.filesDone,
+    filesTotal: detail.filesTotal,
+    filename: detail.filename,
+    paused: detail.paused,
+    startedAt: detail.startedAt,
+    stageId: detail.stageId,
   });
 });
 
@@ -2805,12 +3297,26 @@ async function cancelLauncherTask(id: string): Promise<void> {
   taskCancelInFlight = true;
   try {
     const result = await api.cancelDownloads();
-    if (result?.ok) {
-      clearLauncherTask('download');
-      clearLauncherTask('download-batch');
-    }
+    if (result?.ok) archiveCancelledDownloads();
   } finally {
     taskCancelInFlight = false;
+  }
+}
+
+function archiveCancelledDownloads(): void {
+  downloadsPaused = false;
+  for (const id of ['download', 'download-batch', 'install', 'launch']) {
+    const task = launcherTasks.get(id);
+    if (!task || task.settled) continue;
+    upsertLauncherTask({
+      ...task,
+      tone: 'cancelled',
+      stage: t('tasks.cancelled'),
+      paused: false,
+      speedBps: 0,
+      cancellable: false,
+    });
+    finishLauncherTask(id);
   }
 }
 
@@ -2822,80 +3328,100 @@ function taskTitleFromKey(key: string): string {
 
 function syncTaskFromDownload(data: any): void {
   if (!data) return;
+  if (data.type === 'paused') {
+    downloadsPaused = true;
+    for (const id of ['download', 'download-batch', 'install', 'launch']) {
+      const task = launcherTasks.get(id);
+      if (task && !task.settled) upsertLauncherTask({ ...task, paused: true, speedBps: 0 });
+    }
+    return;
+  }
+  if (data.type === 'resumed') {
+    downloadsPaused = false;
+    for (const id of ['download', 'download-batch', 'install', 'launch']) {
+      const task = launcherTasks.get(id);
+      if (task && !task.settled) upsertLauncherTask({ ...task, paused: false });
+    }
+    return;
+  }
   if (data.type === 'cancelled') {
-    clearLauncherTask('download');
-    clearLauncherTask('download-batch');
+    archiveCancelledDownloads();
     return;
   }
-  if (data.type === 'start') {
-    const size = Number(data.size) || 0;
-    downloadPrevReceived = 0;
-    downloadPrevTime = Date.now();
-    upsertLauncherTask({
-      id: 'download',
-      title: t('tasks.download'),
-      stage: String(data.filename || ''),
-      percent: size > 0 ? 0 : null,
-      detail: size > 0 ? formatSizeGlobal(size) : '',
-      cancellable: true,
-    });
-    return;
-  }
-  if (data.type === 'progress') {
-    const total = Number(data.total) || 0;
+  if (data.type === 'start' || data.type === 'progress') {
+    foldPipelineCards();
+    const id = pipelineTaskId();
+    dropStrayDownloads(id);
+    const prev = launcherTasks.get(id);
+    const total = Number(data.total || data.size) || 0;
     const received = Number(data.received) || 0;
     const real = total > 0;
-    let speed = '';
+    let speedBps = prev?.speedBps;
     const now = Date.now();
     const elapsed = downloadPrevTime ? (now - downloadPrevTime) / 1000 : 0;
-    if (elapsed >= 0.5) {
-      speed = formatSpeedGlobal((received - downloadPrevReceived) / elapsed);
+    if (data.type === 'start') {
+      downloadPrevReceived = 0;
+      downloadPrevTime = now;
+      speedBps = undefined;
+    } else if (elapsed >= 0.5) {
+      speedBps = Math.max(0, (received - downloadPrevReceived) / elapsed);
       downloadPrevReceived = received;
       downloadPrevTime = now;
     }
-    const left = real ? t('tasks.left', { text: formatSizeGlobal(Math.max(0, total - received)) }) : '';
+    const fileName = String(data.filename || data.path || '');
+    const stageId = taskStageId('', String(data.fileType || ''), String(data.path || fileName)) || prev?.stageId || '';
+    const stage = stageId ? (stageId === 'assets' ? t('tasks.stageAssets') : stageId === 'files' ? t('tasks.stageFiles') : stageId === 'mods' ? t('tasks.stageMods') : stageId === 'packs' ? t('tasks.stagePacks') : t('tasks.stageCheck')) : (prev?.stage || fileName);
+    const filesTotal = prev?.filesTotal || 0;
+    const known = filesTotal > 0 || real;
+    const percent = known
+      ? jobPercent(prev, stageId, pipelineFraction({
+        filesDone: prev?.filesDone || 0,
+        filesTotal,
+        fileReceived: real ? received : undefined,
+        fileTotal: real ? total : undefined,
+      }))
+      : (prev?.percent ?? null);
     upsertLauncherTask({
-      id: 'download',
-      title: launcherTasks.get('download')?.title || t('tasks.download'),
-      stage: String(data.filename || ''),
-      percent: real ? Math.min(100, Math.round((received / total) * 100)) : null,
-      detail: [left, speed].filter(Boolean).join(' · '),
+      id,
+      title: prev?.title || (id === 'launch' ? t('tasks.launch') : t('tasks.install')),
+      stage,
+      filename: fileName,
+      percent,
+      detail: real ? t('tasks.left', { text: formatSizeGlobal(Math.max(0, total - received)) }) : '',
       cancellable: true,
+      tone: 'download',
+      received: received || prev?.received,
+      totalBytes: filesTotal > 0 ? prev?.totalBytes : (real ? total : prev?.totalBytes),
+      speedBps,
+      filesDone: prev?.filesDone,
+      filesTotal: prev?.filesTotal,
+      stageId: stageId || undefined,
+      paused: downloadsPaused,
     });
     return;
   }
-  if (data.type === 'done') {
-    const stage = data.buildCreated
-      ? t('log.buildCreatedLabel', { name: data.build?.name || '' })
-      : t('log.done', { file: data.filename || '' });
+  if (data.type === 'done' || data.type === 'error') {
+    const install = launcherTasks.get('install');
+    const id = install && !install.settled ? 'install' : 'download';
+    const prev = launcherTasks.get(id);
+    const failed = data.type === 'error';
     upsertLauncherTask({
-      id: 'download',
-      title: launcherTasks.get('download')?.title || t('tasks.download'),
-      stage,
-      percent: 100,
+      id,
+      title: prev?.title || t('tasks.install'),
+      stage: failed
+        ? String(data.message || '')
+        : data.buildCreated
+          ? t('log.buildCreatedLabel', { name: data.build?.name || '' })
+          : t('log.done', { file: data.filename || '' }),
+      percent: failed ? (prev?.percent ?? 100) : 100,
       detail: '',
-      tone: 'success',
+      tone: failed ? 'error' : 'success',
+      stageId: prev?.stageId,
+      visited: prev?.visited,
     });
-    if (launcherTasks.has('download-batch')) {
-      const batch = launcherTasks.get('download-batch')!;
-      upsertLauncherTask({ ...batch, percent: 100, detail: '', tone: 'success' });
-    }
+    finishLauncherTask(id, failed ? 4000 : 3000);
     finishLauncherTask('download', 3000);
     finishLauncherTask('download-batch', 3000);
-    return;
-  }
-  if (data.type === 'error') {
-    const prev = launcherTasks.get('download');
-    upsertLauncherTask({
-      id: 'download',
-      title: t('tasks.download'),
-      stage: String(data.message || ''),
-      percent: prev?.percent ?? 100,
-      detail: '',
-      tone: 'error',
-    });
-    finishLauncherTask('download', 4000);
-    finishLauncherTask('download-batch', 4000);
     return;
   }
   if (data.kind !== 'status') return;
@@ -2907,37 +3433,59 @@ function syncTaskFromDownload(data: any): void {
   const hasDone = Number.isFinite(done) && done >= 0;
   const title = taskTitleFromKey(String(data.key || ''));
   const cancellable = downloadStatusCancellable(String(data.key || ''));
+  foldPipelineCards();
+  const id = String(data.key || '').startsWith('import.') || String(data.key || '').startsWith('launchers.')
+    ? 'import'
+    : pipelineTaskId();
+  if (id !== 'import') dropStrayDownloads(id);
+  const stageId = taskStageId(String(data.key || ''), undefined, String(params.path || params.file || ''));
+  const prev = launcherTasks.get(id);
   if (hasTotal && hasDone) {
     const safeDone = Math.min(done, total);
+    const stageNow = stageId || prev?.stageId || '';
+    const percent = jobPercent(prev, stageNow, pipelineFraction({ filesDone: safeDone, filesTotal: total }));
     upsertLauncherTask({
-      id: 'download-batch',
-      title,
-      stage: params.file ? String(params.file) : msg,
-      percent: Math.min(100, Math.round((safeDone / total) * 100)),
+      id,
+      title: prev?.title || title,
+      stage: stageId ? (stageId === 'mods' ? t('tasks.stageMods') : stageId === 'packs' ? t('tasks.stagePacks') : stageId === 'assets' ? t('tasks.stageAssets') : stageId === 'files' ? t('tasks.stageFiles') : t('tasks.stageCheck')) : msg,
+      filename: params.file ? String(params.file) : undefined,
+      percent,
       detail: t('tasks.files', { done: safeDone, total }),
       cancellable,
-      tone: data.key === 'smp.packFileErr' ? 'error' : undefined,
+      tone: data.key === 'smp.packFileErr' ? 'error' : 'download',
+      filesDone: safeDone,
+      filesTotal: total,
+      received: prev?.received,
+      totalBytes: prev?.totalBytes,
+      stageId: stageId || undefined,
+      paused: downloadsPaused,
     });
     return;
   }
   if (hasTotal) {
     upsertLauncherTask({
-      id: 'download-batch',
-      title,
+      id,
+      title: prev?.title || title,
       stage: msg,
-      percent: 0,
-      detail: t('tasks.files', { done: 0, total }),
+      percent: prev?.percent ?? 0,
+      detail: t('tasks.files', { done: prev?.filesDone || 0, total }),
       cancellable,
+      filesDone: prev?.filesDone,
+      filesTotal: total,
+      stageId: stageId || prev?.stageId,
+      paused: downloadsPaused,
     });
     return;
   }
   upsertLauncherTask({
-    id: 'download',
-    title,
+    id,
+    title: prev?.title || title,
     stage: msg,
-    percent: null,
+    percent: prev?.percent ?? null,
     detail: '',
     cancellable,
+    stageId: stageId || undefined,
+    paused: downloadsPaused,
   });
 }
 
@@ -2946,68 +3494,119 @@ function syncTaskFromLaunch(data: any): void {
   const msg = (d: any): string => (d.key ? t(d.key, d.params) : (d.message || ''));
   if (data.kind === 'info' || data.kind === 'debug' || data.kind === 'log') return;
   if (data.kind === 'launching') {
-    clearLauncherTask('launch');
+    foldPipelineCards();
+    const id = pipelineTaskId('launch');
+    const prev = launcherTasks.get(id);
+    if (prev && !prev.settled) {
+      upsertLauncherTask({ ...prev, percent: 100, tone: 'success', stage: prev.stage || t('tasks.done'), cancellable: false });
+      finishLauncherTask(id);
+    }
     return;
   }
   if (data.kind === 'close') {
     const failed = Boolean(data.code && data.code !== 0);
+    foldPipelineCards();
+    const id = pipelineTaskId('launch');
+    const prev = launcherTasks.get(id);
     upsertLauncherTask({
-      id: 'launch',
-      title: t('tasks.launch'),
+      id,
+      title: prev?.title || t('tasks.launch'),
       stage: failed ? t('status.minecraftCrashed') : t('status.minecraftClosed'),
-      percent: failed ? null : 100,
+      percent: failed ? (prev?.percent ?? null) : 100,
       detail: '',
       tone: failed ? 'error' : 'success',
+      cancellable: false,
     });
-    finishLauncherTask('launch', 4000);
+    finishLauncherTask(id, 4000);
     return;
   }
   if (data.kind === 'download') {
+    foldPipelineCards();
     const sTotal = Number(data.total?.size) || 0;
     const sDone = Number(data.downloaded?.size) || 0;
     const aTotal = Number(data.total?.amount) || 0;
     const aDone = Number(data.downloaded?.amount) || 0;
-    let percent: number | null = null;
+    const id = pipelineTaskId('launch');
+    const current = launcherTasks.get(id);
+    const stageId = taskStageId(String(data.key || ''), String(data.fileType || ''), String(data.filename || '')) || 'assets';
+    const percent = (sTotal > 0 || aTotal > 0)
+      ? jobPercent(current, stageId, pipelineFraction({
+        batchReceived: sDone,
+        batchTotal: sTotal,
+        filesDone: aDone,
+        filesTotal: aTotal,
+      }))
+      : (current?.percent ?? null);
     let detail = '';
     if (sTotal > 0) {
-      percent = Math.min(100, Math.round((sDone / sTotal) * 100));
       detail = t('tasks.left', { text: formatSizeGlobal(Math.max(0, sTotal - sDone)) });
     } else if (aTotal > 0) {
-      percent = Math.min(100, Math.round((aDone / aTotal) * 100));
       detail = t('tasks.files', { done: aDone, total: aTotal });
+    }
+    const fileName = String(data.filename || '');
+    if (fileName) {
+      const doneText = sTotal > 0 ? `${formatSizeGlobal(sDone)} / ${formatSizeGlobal(sTotal)}` : formatSizeGlobal(sDone);
+      detail = `${fileName} · ${doneText}`;
     }
     if (data.speed) {
       const speed = formatSpeedGlobal(Number(data.speed) || 0);
       detail = detail ? `${detail} · ${speed}` : speed;
     }
+    const speedBps = Number(data.speed) || 0;
+    const filesDone = aTotal > 0 ? Math.min(aTotal, aDone) : current?.filesDone;
     upsertLauncherTask({
-      id: 'launch',
-      title: t('tasks.launch'),
-      stage: msg(data),
+      id,
+      title: current?.title || (id === 'launch' ? t('tasks.launch') : t('tasks.install')),
+      stage: stageId === 'assets' ? t('tasks.stageAssets') : stageId === 'files' ? t('tasks.stageFiles') : (msg(data) || current?.stage || ''),
       percent,
       detail,
+      cancellable: true,
+      tone: 'download',
+      received: sDone || undefined,
+      totalBytes: sTotal || undefined,
+      filesDone,
+      filesTotal: aTotal || current?.filesTotal,
+      filename: fileName || current?.filename,
+      speedBps: speedBps || undefined,
+      stageId,
+      paused: downloadsPaused,
     });
     return;
   }
   if (data.kind === 'error' || data.kind === 'crash') {
-    const prev = launcherTasks.get('launch');
+    const text = msg(data);
+    if (text.includes('Promise.prototype.then')) {
+      dropStaleDownloadErrors();
+      return;
+    }
+    foldPipelineCards();
+    const id = pipelineTaskId('launch');
+    const prev = launcherTasks.get(id);
     upsertLauncherTask({
-      id: 'launch',
-      title: t('tasks.launch'),
+      id,
+      title: prev?.title || t('tasks.launch'),
       stage: msg(data) || t('status.minecraftCrashed'),
       percent: prev?.percent ?? 100,
       detail: '',
       tone: 'error',
     });
-    finishLauncherTask('launch', 4000);
+    finishLauncherTask(id, 4000);
     return;
   }
+  foldPipelineCards();
+  const id = pipelineTaskId('launch');
+  const current = launcherTasks.get(id);
+  const stageId = taskStageId(String(data.key || ''), data.kind) || current?.stageId;
   upsertLauncherTask({
-    id: 'launch',
-    title: t('tasks.launch'),
-    stage: msg(data),
-    percent: null,
-    detail: '',
+    id,
+    title: current?.title || (id === 'launch' ? t('tasks.launch') : t('tasks.install')),
+    stage: msg(data) || current?.stage || '',
+    percent: current?.percent ?? null,
+    detail: current?.detail || '',
+    cancellable: true,
+    tone: 'download',
+    stageId: stageId || undefined,
+    paused: downloadsPaused,
   });
 }
 
@@ -3026,29 +3625,6 @@ let downloadPrevReceived = 0;
 let downloadPrevTime = 0;
 
 /* ===== INIT ===== */
-
-const SPLASH_MIN_MS = 600;
-const SPLASH_SAFETY_MS = 6000;
-
-let initStartedAt = performance.now();
-let splashClosed = false;
-
-function closeSplash(): void {
-  if (splashClosed) return;
-  splashClosed = true;
-  const splash = document.getElementById('splash');
-  const content = document.getElementById('splash-content');
-  if (content) content.classList.add('fade-out');
-  if (splash) splash.classList.add('fade-out');
-  setTimeout(() => {
-    if (splash) splash.style.display = 'none';
-  }, 500);
-}
-
-function requestCloseSplash(): void {
-  if (splashClosed) return;
-  closeSplash();
-}
 
 /** Аккаунт прошлого сеанса. Ошибка сети или IPC не должна оставлять лаунчер без выбора. */
 async function restoreStartupAccount(): Promise<void> {
@@ -3100,7 +3676,11 @@ function applyAboutInfo(): void {
   const aboutPlat = document.getElementById('about-platform');
   if (aboutPlat) aboutPlat.textContent = info.platform || '—';
   const nodeVer = document.getElementById('about-node');
-  if (nodeVer) nodeVer.textContent = info.nodeVersion || '--';
+  if (nodeVer && api.getRustVersion) {
+    api.getRustVersion().then((ver) => {
+      if (ver) nodeVer.textContent = ver;
+    }).catch(() => {});
+  }
   const aboutVer = document.getElementById('about-version');
   if (aboutVer && api?.getAppVersion) {
     api.getAppVersion().then((ver) => {
@@ -3110,21 +3690,59 @@ function applyAboutInfo(): void {
   }
 }
 
+/** Первый кадр: словарь уже применён, дом и обложка из кэша нарисованы. */
+function signalChromeReady(): void {
+  const fire = (): void => {
+    const win = window as unknown as { __ucChromeSent?: boolean; chrome?: { webview?: { postMessage: (msg: string) => void } } };
+    if (win.__ucChromeSent) return;
+    win.__ucChromeSent = true;
+    try {
+      win.chrome?.webview?.postMessage(JSON.stringify({ op: 'send', channel: 'ui:chrome', args: [] }));
+    } catch {
+      /* запасной таймер окна откроет само */
+    }
+  };
+  const paint = (): void => {
+    requestAnimationFrame(() => requestAnimationFrame(fire));
+  };
+  const img = document.querySelector<HTMLImageElement>('#home-news-cover img');
+  if (!img || (img.complete && img.naturalWidth > 0)) {
+    paint();
+    return;
+  }
+  const timer = window.setTimeout(paint, 450);
+  const done = (): void => {
+    window.clearTimeout(timer);
+    paint();
+  };
+  img.addEventListener('load', done, { once: true });
+  img.addEventListener('error', done, { once: true });
+}
+
 async function init(): Promise<void> {
   await setLang(localStorage.getItem('Undefined Client-language') || 'ru');
-  // Библиотека читается до экрана агента: ошибка чата не должна оставлять сборки пустыми.
   try {
-    await loadBuilds();
-    await loadServers();
+    initProjectCream();
   } catch (err) {
-    console.error('[launcher] библиотека', err);
+    console.error('[launcher] Project Cream', err);
   }
-  // Тема, аккаунт и «О программе» не зависят от агента и фона.
+  // Новости, сборки и серверы не ждут друг друга: домашний кадр берёт то, что уже на диске.
+  const newsP = loadNews(false);
+  const libraryP = Promise.all([
+    loadBuilds().catch((err) => console.error('[launcher] библиотека', err)),
+    loadServers().catch((err) => console.error('[launcher] серверы', err)),
+  ]);
   try {
     loadTheme();
   } catch (err) {
     console.error('[launcher] тема', err);
   }
+  await Promise.race([
+    Promise.all([newsP, libraryP]),
+    new Promise((resolve) => window.setTimeout(resolve, 900)),
+  ]);
+  renderHomeNews();
+  signalChromeReady();
   try {
     await restoreStartupAccount();
   } catch (err) {
@@ -3212,8 +3830,8 @@ async function init(): Promise<void> {
         name: b.name,
         meta: [b.gameVersion, b.loader, b.loaderVersion].filter(Boolean).join(' · '),
       })),
-    openInstanceShare: (shareId) => {
-      void openShareImportModal(String(shareId || ''));
+    openInstanceShare: (shareId, join) => {
+      void openShareImportModal(String(shareId || ''), join);
     },
     createInstanceShare: async (buildId) => {
       const authorName =
@@ -3280,7 +3898,8 @@ async function init(): Promise<void> {
     launchJoinServer: async (server, hint) => {
       // Предпочитаем сборку с совпадающим именем из activity друга
       if (hint?.buildName) {
-        const byName = savedBuilds.find((b) => b.name === hint.buildName);
+        const q = hint.buildName.trim().toLowerCase();
+        const byName = savedBuilds.find((b) => b.name.trim().toLowerCase() === q);
         if (byName) {
           await launchBuild(byName, {
             ip: server.ip,
@@ -3394,9 +4013,6 @@ async function init(): Promise<void> {
   } catch (err) {
     console.error('[launcher] лента', err);
   }
-
-  initStartedAt = performance.now();
-  setTimeout(requestCloseSplash, SPLASH_SAFETY_MS);
 
   try {
   // Фон главной: выбранный ролик или свой файл, без случайной смены
@@ -3556,10 +4172,10 @@ async function init(): Promise<void> {
   // Список версий Minecraft для модалки сборки
   renderVersionFilterSettings();
   void ensureBuildVersionsLoaded();
-  void refreshInstanceLocationSettings();
-
-  const remaining = SPLASH_MIN_MS - (performance.now() - initStartedAt);
-  setTimeout(requestCloseSplash, Math.max(0, remaining));
+  // Диски не нужны первому кадру: опрос приводов откладываем, сборки и аккаунты уже прочитаны.
+  window.setTimeout(() => {
+    void refreshInstanceLocationSettings();
+  }, 2000);
 
   // ===== Deep link uclient:// =====
   // Ссылки уже запущенного лаунчера приходят событием, ссылка холодного старта
@@ -3572,7 +4188,7 @@ async function init(): Promise<void> {
       .catch(() => {});
   }
 
-  // Скрытые вкладки прогреваются в простое, уже после снятия сплэша: к этому
+  // Скрытые вкладки прогреваются в простое, после первого кадра: к этому
   // моменту GPU-процесс поднят и WebGL-контекст создаётся заметно дешевле.
   scheduleIdle(() => {
     void ensureSkinTab();
@@ -3668,8 +4284,10 @@ function renderBuildCardHtml(b: Build, idx: number): string {
         </div>
       </div>
       <div class="build-card-actions">
-        <button class="build-card-btn launch-btn${isRunning ? ' is-running' : ''}" data-build-id="${escapeHtml(b.id)}" title="${escapeHtml(isRunning ? t('btn.playing') : t('btn.launch'))}" aria-label="${escapeHtml(isRunning ? t('btn.playing') : t('btn.launch'))}"${runningBuild ? ' disabled' : ''}>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M0 1.61803C0 0.724419 0.724419 0 1.61803 0C1.86923 0 2.11697 0.058484 2.34164 0.17082L13.1056 5.55279C13.6537 5.82687 14 6.38713 14 7C14 7.61287 13.6537 8.17313 13.1056 8.44721L2.34164 13.8292C2.11697 13.9415 1.86923 14 1.61803 14C0.724419 14 0 13.2756 0 12.382V1.61803Z" fill="currentColor"/></svg>
+        <button class="build-card-btn launch-btn${isRunning ? ' is-stop' : ''}" data-build-id="${escapeHtml(b.id)}" data-running="${isRunning ? '1' : '0'}" title="${escapeHtml(isRunning ? t('btn.stop') : t('btn.launch'))}" aria-label="${escapeHtml(isRunning ? t('btn.stop') : t('btn.launch'))}"${runningBuild && !isRunning ? ' disabled' : ''}>
+          ${isRunning
+            ? '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg"><rect width="12" height="12" rx="2" fill="currentColor"/></svg>'
+            : '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M0 1.61803C0 0.724419 0.724419 0 1.61803 0C1.86923 0 2.11697 0.058484 2.34164 0.17082L13.1056 5.55279C13.6537 5.82687 14 6.38713 14 7C14 7.61287 13.6537 8.17313 13.1056 8.44721L2.34164 13.8292C2.11697 13.9415 1.86923 14 1.61803 14C0.724419 14 0 13.2756 0 12.382V1.61803Z" fill="currentColor"/></svg>'}
         </button>
         <div class="build-card-toolrow">
           <button class="build-card-btn build-share-btn" data-build-id="${escapeHtml(b.id)}" title="${t('btn.share')}" aria-label="${t('btn.share')}">
@@ -3740,7 +4358,12 @@ function bindBuildCardActions(root: HTMLElement): void {
   root.querySelectorAll<HTMLElement>('.launch-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const build = savedBuilds.find((b) => b.id === btn.getAttribute('data-build-id'));
-      if (build) await launchBuild(build);
+      if (!build) return;
+      if (btn.getAttribute('data-running') === '1') {
+        await stopRunningBuild(build);
+        return;
+      }
+      await launchBuild(build);
     });
   });
   root.querySelectorAll<HTMLElement>('.build-share-btn').forEach((btn) => {
@@ -4122,6 +4745,7 @@ function populateLoaderVersions(loader: string, mcVersion: string): void {
     return;
   }
   if (!api?.getLoaderVersions || !verSelect || !verMenu) return;
+  if (!mcVersion || mcVersion === 'latest_release') return;
   const hint = document.getElementById('modal-build-loader-ver-hint');
   if (hint) {
     hint.textContent = t('loader.loading');
@@ -4358,7 +4982,7 @@ async function autoApplyCompatibleJava(): Promise<void> {
   if (!javaSelect) return;
   if (javaAutoApplied && javaSelect.value !== lastAutoJavaPath) return;
   const versionSelect = document.getElementById('modal-build-version') as HTMLSelectElement;
-  const version = versionSelect?.value || 'latest_release';
+  const version = versionSelect?.value || '';
   if (!version) return;
   let need = 0;
   try {
@@ -4735,10 +5359,15 @@ function srvSmoothChart(samples: { t: string; online: number }[]): string {
   const padB = 6;
   const max = Math.max(1, ...pts.map((p) => p.online));
   const step = pts.length === 1 ? 0 : (w - padL - padR) / (pts.length - 1);
-  const coords = pts.map((p, i) => ({
+  let coords = pts.map((p, i) => ({
     x: padL + i * step,
     y: h - padB - (p.online / max) * (h - padT - padB),
   }));
+  // Одна известная точка — уровень на всю ширину, а не точка у левого края.
+  if (pts.length === 1 && coords[0]) {
+    const y = coords[0].y;
+    coords = [{ x: padL, y }, { x: w - padR, y }];
+  }
   const line = srvSmoothPath(coords);
   const last = coords[coords.length - 1];
   const area = `${line}L${last.x.toFixed(1)},${h - padB}L${padL},${h - padB}Z`;
@@ -5229,7 +5858,8 @@ function srvSorted(a: CatalogServerEntry, b: CatalogServerEntry): number {
 function srvTone(online: boolean, latency: unknown): string {
   if (!online) return 'off';
   const ms = Number(latency);
-  if (!Number.isFinite(ms) || ms <= 0) return 'good';
+  // Пока тёплый замер не готов — прочерк и тусклые полоски, не «хороший» пинг с холодного старта.
+  if (!Number.isFinite(ms) || ms <= 0) return 'wait';
   if (ms <= 80) return 'good';
   if (ms <= 140) return 'mid';
   if (ms <= 220) return 'slow';
@@ -5245,6 +5875,7 @@ function srvPingSvg(tone: string): string {
     slow: ['#FFC04C', '#FFC04C', dim, dim],
     bad: ['#FF4C4C', dim, dim, dim],
     off: [dim, dim, dim, dim],
+    wait: [dim, dim, dim, dim],
   };
   const [short, mid, tall, top] = bars[tone] || bars.off;
   return `<svg class="scat-ping" width="18" height="12" viewBox="0 0 18 12" aria-hidden="true"><rect x="15" width="3" height="12" rx="1" fill="${top}"/><rect x="10" y="2" width="3" height="10" rx="1" fill="${tall}"/><rect x="5" y="4" width="3" height="8" rx="1" fill="${mid}"/><rect y="6" width="3" height="6" rx="1" fill="${short}"/></svg>`;
@@ -5846,10 +6477,13 @@ document.getElementById('srv-info-scroll')?.addEventListener('mousemove', (e) =>
   const range = srvChartRange(samples, idx);
   tip.hidden = false;
   tip.innerHTML = `<b>${Number(samples[idx].online || 0).toLocaleString('ru-RU')}</b>${range ? `<small>${srvEsc(range)}</small>` : ''}`;
+  const z = uiZoom();
   const half = (tip.offsetWidth || 96) / 2;
-  const left = Math.max(half + 4, Math.min(rect.width - half - 4, e.clientX - rect.left));
+  const localX = (e.clientX - rect.left) / z;
+  const localW = rect.width / z;
+  const left = Math.max(half + 4, Math.min(localW - half - 4, localX));
   tip.style.left = `${left}px`;
-  tip.style.top = `${e.clientY - rect.top}px`;
+  tip.style.top = `${(e.clientY - rect.top) / z}px`;
 });
 document.getElementById('srv-info-scroll')?.addEventListener('mouseleave', () => {
   const scroll = document.getElementById('srv-info-scroll');
@@ -6370,13 +7004,13 @@ setGamepadLook((x, y, dt) => {
  * offsetY < 0 — модель ниже центра: запас сверху под .skin-preview-top
  * (объёмный outer поднимает bbox, без сдвига голова лезет под бейджи).
  */
-const SKIN_VIEWER_FRAME = { fillY: 0.54, maxFillX: 0.72, offsetY: -0.16 };
+const SKIN_VIEWER_FRAME = { fillY: 0.58, maxFillX: 0.66, offsetY: 0.02 };
 
 /** Кадрирование погрудных мини-превью */
 const SKIN_CARD_FRAME = { fillY: 0.96, maxFillX: 0.94, offsetY: 0 };
 
-/** Размер мини-превью в CSS-пикселях — синхронизирован с .skin-card canvas в styles.css */
-const PREVIEW_SIZE = { w: 76, h: 84 };
+/** Квадрат карточки. CSS растягивает его на ячейку сетки. */
+const PREVIEW_SIZE = { w: 160, h: 160 };
 
 const SKIN_ANIM_IDS: SkinAnimId[] = [
   'idle', 'walk', 'run', 'sneak', 'wave', 'hit', 'hello', 'look', 'cool', 'think', 'dab', 'glide', 'victory', 'sleep', 'dance',
@@ -6394,17 +7028,58 @@ const SKIN_SHOT_FRAMES: Record<ShotPresetId, { fillY: number; maxFillX: number; 
 /** Текущий режим анимации основного вьювера */
 let skinAnimMode: SkinAnimId = 'idle';
 let skinShotPreset: ShotPresetId | null = null;
+let skinEmoteId: string | null = null;
+let skinEmotes: EmoteEntry[] = [];
 
 /** Пересчёт кадра под текущий размер сцены (ресайз окна, смена скина/плаща) */
 function fitSkinViewer(): void {
   if (!skinViewer || skinViewer.disposed || !skinCanvas) return;
-  const width = skinCanvas.clientWidth;
-  const height = skinCanvas.clientHeight;
+  const stage = skinCanvas.parentElement;
+  const width = stage?.clientWidth || skinCanvas.clientWidth;
+  const height = stage?.clientHeight || skinCanvas.clientHeight;
   // Скрытая вкладка даёт нулевой размер — кадрировать нечего
   if (width < 2 || height < 2) return;
+  // Холст всегда на всю сцену. Пиксельный размер буфера берём у сцены, а не фиксируем на канвасе:
+  // иначе после роста окна канвас остаётся прежним и снизу остаётся пустая полоса.
+  skinCanvas.style.left = '0';
+  skinCanvas.style.top = '0';
+  skinCanvas.style.right = '0';
+  skinCanvas.style.bottom = '0';
+  skinCanvas.style.width = '100%';
+  skinCanvas.style.height = '100%';
   skinViewer.setSize(width, height);
   const frame = skinShotPreset ? SKIN_SHOT_FRAMES[skinShotPreset] : SKIN_VIEWER_FRAME;
   skinViewer.fitPlayerToFrame(frame);
+  const rail = document.getElementById('skin-rail-left');
+  const shift = rail ? Math.round(rail.getBoundingClientRect().width / 2) : 180;
+  skinViewer.threeCamera.setViewOffset(width, height, shift, 0, width, height);
+  syncSkinViewerBackground();
+}
+
+/**
+ * Фон сцены в тон акцента и по яркости как разделы.
+ * ACES гасит тёмный Color: #202020 на экране становится почти чёрным и теряет оттенок.
+ * В буфер кладём заранее поднятый цвет. Кривая снята с кадра: 32→16, 65→59, 76→75.
+ */
+function syncSkinViewerBackground(): void {
+  if (!skinViewer || skinViewer.disposed) return;
+  const accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  const accent = hexToRgb(accentHex) || { r: 112, g: 173, b: 223 };
+  const mix = 0.1;
+  const base = 0x26;
+  const target = (channel: number) => Math.round(base * (1 - mix) + channel * mix);
+  const sourceForDisplayed = (displayed: number) => {
+    if (displayed >= 74) return displayed;
+    if (displayed >= 59) return Math.round(65 + (displayed - 59) * (11 / 16));
+    return Math.round(32 + (displayed - 16) * (33 / 43));
+  };
+  const r = sourceForDisplayed(target(accent.r));
+  const g = sourceForDisplayed(target(accent.g));
+  const b = sourceForDisplayed(target(accent.b));
+  const hex = (r << 16) | (g << 8) | b;
+  const bg = skinViewer.threeScene.background as { setHex?: (value: number) => void } | null;
+  bg?.setHex?.(hex);
+  (skinViewer as unknown as { renderer: { setClearColor: (value: number, alpha: number) => void } }).renderer.setClearColor(hex, 1);
 }
 
 let skinFitTimer = 0;
@@ -6439,10 +7114,13 @@ function initSkinViewer(): void {
     syncSkinPoseButtons();
     bindSkinCursorLook();
     (window as unknown as { __skinViewer?: SkinViewEngine }).__skinViewer = skinViewer;
-    if (typeof ResizeObserver !== 'undefined') {
-      new ResizeObserver(() => scheduleSkinViewerFit()).observe(skinCanvas);
+    if (typeof ResizeObserver !== 'undefined' && skinCanvas.parentElement) {
+      new ResizeObserver(() => scheduleSkinViewerFit()).observe(skinCanvas.parentElement);
     }
+    scheduleSkinViewerFit();
     applySkinViewerDebugSetting();
+    skinViewer.loadWinterHat(winterHatAsset('head-creeper.jem'), winterHatAsset('head-creeper.png'));
+    applyNewYearMode();
   } catch (e) {
     console.error('skinviewengine init failed', e);
   }
@@ -6879,6 +7557,7 @@ function setSkinAnimDropdownOpen(open: boolean): void {
 function setSkinAnimMode(mode: SkinAnimId): void {
   if (!skinViewer || skinViewer.disposed) return;
   skinShotPreset = null;
+  skinEmoteId = null;
   skinViewer.clearShotPreset();
   skinAnimMode = mode;
   skinViewer.setAnimation(createSkinAnimation(mode));
@@ -6922,8 +7601,12 @@ function syncSkinPoseButtons(): void {
 
 function syncSkinAnimButtons(): void {
   const label = document.getElementById('skin-anim-trigger-label');
+  const emote = skinEmotes.find((item) => item.id === skinEmoteId);
   if (label) {
-    if (skinShotPreset) {
+    if (emote) {
+      label.removeAttribute('data-i18n');
+      label.textContent = emote.name;
+    } else if (skinShotPreset) {
       label.setAttribute('data-i18n', SKIN_POSE_I18N[skinShotPreset]);
       label.textContent = t(SKIN_POSE_I18N[skinShotPreset]);
     } else {
@@ -6932,10 +7615,46 @@ function syncSkinAnimButtons(): void {
     }
   }
   const highlightAnim =
-    skinShotPreset === 'bust' || skinShotPreset === 'discord' ? null : skinAnimMode;
+    skinEmoteId || skinShotPreset === 'bust' || skinShotPreset === 'discord' ? null : skinAnimMode;
   document.querySelectorAll<HTMLElement>('#skin-anim-menu [data-anim]').forEach((el) => {
     el.classList.toggle('active', el.getAttribute('data-anim') === highlightAnim);
   });
+  document.querySelectorAll<HTMLElement>('#skin-emote-list [data-emote]').forEach((el) => {
+    el.classList.toggle('active', el.getAttribute('data-emote') === skinEmoteId);
+  });
+}
+
+function playSkinEmote(id: string): void {
+  const entry = skinEmotes.find((item) => item.id === id);
+  if (!entry || !skinViewer || skinViewer.disposed) return;
+  skinShotPreset = null;
+  skinViewer.clearShotPreset();
+  skinEmoteId = id;
+  skinViewer.setAnimation(new EmoteClipAnimation(entry.document));
+  skinViewer.setCursorFollow(false);
+  skinViewer.setCursorAim(0, 0);
+  fitSkinViewer();
+  syncSkinAnimButtons();
+  syncSkinPoseButtons();
+  updateSkinLocatorBadge();
+  setSkinAnimDropdownOpen(false);
+}
+
+async function fillSkinEmoteMenu(): Promise<void> {
+  const root = document.getElementById('skin-emote-list');
+  if (!root) return;
+  const remote = await api?.listEmotes?.().catch(() => null);
+  const user = Array.isArray(remote) ? remote.map((row) => emoteFromUser(row as { id?: string; name?: string; document?: import('./emote-clip').EmoteDocument })).filter((item): item is EmoteEntry => Boolean(item)) : [];
+  const seen = new Set<string>();
+  skinEmotes = user.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+  root.innerHTML = skinEmotes.map((item) =>
+    `<button type="button" class="skin-anim-option" data-emote="${escapeHtml(item.id)}">${escapeHtml(item.name)}</button>`
+  ).join('');
+  syncSkinAnimButtons();
 }
 
 /** Одна поза для всех карточек скинов: три четверти, без разброса по id. */
@@ -6969,6 +7688,26 @@ function ensureSkinTab(): Promise<void> {
   if (!skinTabPromise) {
     skinTabPromise = (async () => {
       initSkinViewer();
+      void fillSkinEmoteMenu();
+      mountCommunitySkins({
+        t,
+        escapeHtml,
+        isOffline: () => isOfflineAccount(),
+        search: (query, offset) => api?.searchCommunitySkins?.(query, offset),
+        fetchImage: (url) => api?.fetchSkinImage?.(url) ?? Promise.resolve(null),
+        renderPreview: (canvas, dataUrl) => queueCardPreview(canvas, dataUrl, null, SKIN_CARD_YAW),
+        addSkin: async (name, dataUrl) => {
+          if (isOfflineAccount()) return;
+          const id = `skin-${accountCosmeticsKey().slice(0, 8)}-nmc-${Date.now().toString(36)}`;
+          await saveAccountSkin({ id, name, dataUrl });
+          setActiveSkinId(id);
+          await loadSkinToViewer(dataUrl);
+          updateNameType(name, t('acc.local'));
+          await loadSkinsList();
+          void applyActiveCosmetics();
+          document.querySelector<HTMLElement>('[data-skin-tab="mine"]')?.click();
+        },
+      });
       bindSkinLocatorBadge();
       updateSkinsAccountUi();
       const auth = accountAuthType();
@@ -7127,6 +7866,11 @@ function isOfflineAccount(): boolean {
   return auth === 'offline' || auth === 'crack' || accountCosmeticsKey() === 'offline';
 }
 
+function isElyAccount(): boolean {
+  const auth = accountAuthType();
+  return auth === 'yggdrasil' || auth === 'ely' || auth === 'ely.by';
+}
+
 function canShowCapesRail(): boolean {
   return accountAuthType() === 'msa' && !isOfflineAccount();
 }
@@ -7238,6 +7982,20 @@ async function ensureElySkinFallback(): Promise<boolean> {
 const OFFLINE_STEVE_SKIN_URL = '../../assets/skins/steve.png';
 const ADD_ACCOUNT_SKIN_URL = '../../assets/skins/dummy.png';
 
+// Голова 8×8 и шлем, ближайший сосед. Чужой скин для офлайна не берём.
+const steveHeadCache = new Map<number, Promise<string | null>>();
+
+function steveHeadDataUrl(size = 32): Promise<string | null> {
+  const cached = steveHeadCache.get(size);
+  if (cached) return cached;
+  const job = drawSkinHeadAvatar(OFFLINE_STEVE_SKIN_URL, size).then((url) => {
+    if (!url) steveHeadCache.delete(size);
+    return url;
+  });
+  steveHeadCache.set(size, job);
+  return job;
+}
+
 async function applyOfflineSteveSkin(): Promise<void> {
   setActiveSkinId(null);
   setActiveCapeId(null);
@@ -7249,17 +8007,15 @@ async function applyOfflineSteveSkin(): Promise<void> {
 /** UI вкладки скинов под тип текущего аккаунта */
 function updateSkinsAccountUi(): void {
   const offline = isOfflineAccount();
+  const ely = isElyAccount() && !offline;
   const showCapes = canShowCapesRail();
 
-  document.getElementById('skin-rail-right')?.classList.toggle('is-hidden', !showCapes);
   document.getElementById('skin-rail-left')?.classList.toggle('is-locked', offline);
-  document.getElementById('skins-offline-lock')?.classList.toggle('hidden', !offline);
-
-  const uploadBtn = document.getElementById('upload-skin-btn') as HTMLButtonElement | null;
-  if (uploadBtn) {
-    uploadBtn.disabled = offline;
-    uploadBtn.classList.toggle('hidden', offline);
-  }
+  document.getElementById('skin-rail-left')?.classList.toggle('is-ely', ely);
+  document.getElementById('skins-offline-lock')?.classList.toggle('hidden', !offline || ely);
+  document.getElementById('skin-ely-managed')?.classList.toggle('hidden', !ely);
+  document.getElementById('skin-tab-capes')?.toggleAttribute('disabled', !showCapes);
+  document.getElementById('skin-capes-note')?.classList.toggle('hidden', showCapes);
   updateSkinLocatorBadge();
 }
 
@@ -7328,6 +8084,9 @@ async function applyActiveCosmetics(opts?: {
       // Клик пользователя — не доверять «уже залит» из meta после 429
       forceSkinUpload: !opts?.silent,
     });
+    if (result?.account) {
+      currentAccount = { ...currentAccount, ...result.account };
+    }
 
     // Селектор, список аккаунтов и карточка «Лицензионный/Ely» — сразу
     if (skin?.dataUrl && (!opts?.silent || result.uploaded || result.local)) {
@@ -7384,18 +8143,16 @@ let previewCapeLoaded: string | null = null;
 function getPreviewEngine(): SkinViewEngine | null {
   if (previewEngine && !previewEngine.disposed) return previewEngine;
   try {
-    // Карточки: погрудный кадр, прозрачный фон, hero-поза
+    // Те же опции, что у основного вьювера: post-FX и pixelRatio ≥ 2. MSAA выключен — он даёт кайму по UV.
     previewEngine = new SkinViewEngine(document.createElement('canvas'), {
       autoDetectModel: true,
       idleAnimation: false,
       enableControls: false,
       antialias: false,
       autoResize: false,
-      transparent: true,
-      presentation: 'bust',
-      enableEffects: false,
+      transparent: false,
+      presentation: 'full',
     });
-    previewEngine.setCameraFov(14);
     previewEngine.setSize(PREVIEW_SIZE.w, PREVIEW_SIZE.h);
     (window as unknown as { __previewEngine?: SkinViewEngine }).__previewEngine = previewEngine;
     previewSkinLoaded = null;
@@ -7432,16 +8189,35 @@ function queueCardPreview(
         previewCapeLoaded = capeDataUrl;
       }
       if (engine.disposed || !target.isConnected) return;
-      // Плащ — со спины, скин — одна и та же поза во всех карточках
+      // Плащ — со спины, в рост. Скин — idle по пояс: bust прячет ноги и кадрирует торс, затем возвращаем студию и post-FX.
       const isCape = Math.abs(yaw - Math.PI) < 0.01;
-      engine.setAnimation(new BustPoseAnimation(0, true));
-      engine.setPlayerYaw(isCape ? Math.PI : SKIN_CARD_YAW);
-      engine.setSize(PREVIEW_SIZE.w * 2, PREVIEW_SIZE.h * 2);
-      engine.fitPlayerToFrame(isCape ? SKIN_CARD_FRAME : { fillY: 0.9, maxFillX: 0.9, offsetY: 0 });
+      if (isCape) {
+        engine.setPresentationMode('full');
+        engine.setAnimation(new BustPoseAnimation(0, true));
+        engine.setPlayerYaw(Math.PI);
+      } else {
+        engine.setPresentationMode('bust');
+        // bust включает прозрачный фон и гасит bloom. Возвращаем свет и отражения вьювера.
+        engine.setUiFlatBackground(null);
+        engine.setAnimation(createSkinAnimation('idle'));
+        engine.setPlayerYaw(SKIN_CARD_YAW);
+      }
+      // Буфер крупнее плитки: даунскейл оставляет блики envMap, как у основного вьювера.
+      const shown = Math.max(64, Math.round(target.parentElement?.clientWidth || target.clientWidth || PREVIEW_SIZE.w));
+      const css = Math.max(360, shown * 2);
+      engine.setSize(css, css);
+      // По пояс и ниже кадра: торс доходит до нижнего края, без пустой полосы.
+      engine.fitPlayerToFrame(isCape ? SKIN_CARD_FRAME : { fillY: 1, maxFillX: 1, offsetY: -0.34 });
       engine.renderFrame();
-      target.width = engine.canvas.width;
-      target.height = engine.canvas.height;
-      target.getContext('2d')?.drawImage(engine.canvas, 0, 0);
+      const src = engine.canvas;
+      target.width = src.width;
+      target.height = src.height;
+      const ctx = target.getContext('2d');
+      if (!ctx) return;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.clearRect(0, 0, target.width, target.height);
+      ctx.drawImage(src, 0, 0);
     } catch (e) {
       console.error('card preview failed', e);
     }
@@ -7479,21 +8255,39 @@ function renderSkinsList(): void {
   const grid = document.getElementById('skins-list');
   if (!grid) return;
   const skins = cosmeticsForCurrentAccount().filter(s => !isCapeId(s.id));
+  skins.sort((a, b) => Number(!String(a.id).startsWith('license-skin-')) - Number(!String(b.id).startsWith('license-skin-')));
   if (skins.length === 0) {
-    grid.innerHTML = '<div class="skins-empty">' + t('skins.none') + '</div>';
+    grid.innerHTML = isElyAccount()
+      ? '<div class="skins-empty">' + t('skins.none') + '</div>'
+      : `<div class="skin-card skin-card-add" id="skin-add-card" role="button" title="${t('btn.uploadSkin')}">
+          <div class="skin-card-shot">
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 2V16M2 9H16" stroke="rgba(255,255,255,0.25)" stroke-width="2" stroke-linecap="round"/></svg>
+          </div>
+        </div>`;
     return;
   }
   const activeId = getActiveSkinId();
-  grid.innerHTML = skins.map(s => {
+  const selectedLabel = t('skins.badgeSelected');
+  const licenseLabel = t('skins.badgeLicense');
+  const addTile = `<div class="skin-card skin-card-add" id="skin-add-card" role="button" title="${t('btn.uploadSkin')}">
+      <div class="skin-card-shot">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 2V16M2 9H16" stroke="rgba(255,255,255,0.25)" stroke-width="2" stroke-linecap="round"/></svg>
+      </div>
+    </div>`;
+  const cards = skins.map(s => {
     const isActive = activeId === s.id;
+    const isLicense = String(s.id).startsWith('license-skin-');
     return `
       <div class="skin-card ${isActive ? 'active' : ''}" data-skin-id="${s.id}">
         ${isDeletableSkinId(s.id) ? '<button class="skin-delete-btn" data-skin-id="'+s.id+'" title="'+t('btn.delete')+'"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M1.5 3h9M4.5 1.5h3M2 3v7.5a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V3M5 4.5v4.5M7 4.5v4.5" stroke="rgba(255,255,255,0.4)" stroke-width="1.2" stroke-linecap="round"/></svg></button>' : ''}
-        <canvas class="skin-card-canvas" width="${PREVIEW_SIZE.w}" height="${PREVIEW_SIZE.h}" data-skin-preview="${s.id}"></canvas>
-        <div class="skin-card-name">${s.name}</div>
+        <div class="skin-card-shot"><canvas class="skin-card-canvas" width="${PREVIEW_SIZE.w}" height="${PREVIEW_SIZE.h}" data-skin-preview="${s.id}"></canvas>
+          <span class="skin-card-badges">${isLicense ? `<span class="skin-badge skin-badge-license">${licenseLabel}</span>` : ''}<span class="skin-badge skin-badge-selected">${selectedLabel}</span></span>
+        </div>
       </div>
     `;
-  }).join('');
+  });
+  if (!isElyAccount()) cards.splice(Math.min(1, cards.length), 0, addTile);
+  grid.innerHTML = cards.join('');
 
   skins.forEach(s => {
     const canvas = grid.querySelector<HTMLCanvasElement>(`canvas[data-skin-preview="${s.id}"]`);
@@ -7554,8 +8348,14 @@ function renderSkinsList(): void {
   });
 }
 
-document.getElementById('upload-skin-btn')?.addEventListener('click', () => {
+document.getElementById('skins-list')?.addEventListener('click', (e) => {
+  const card = (e.target as HTMLElement).closest('#skin-add-card');
+  if (!card || isOfflineAccount() || isElyAccount()) return;
   document.getElementById('skin-file-input')?.click();
+});
+
+document.getElementById('skin-ely-open')?.addEventListener('click', () => {
+  void api?.openExternal?.(ELY_ACCOUNT_LOGIN);
 });
 
 // Сброс вида: после вращения мышью возвращает исходное кадрирование
@@ -7572,6 +8372,11 @@ document.getElementById('skin-anim-trigger')?.addEventListener('click', (e) => {
 });
 
 document.getElementById('skin-anim-menu')?.addEventListener('click', (e) => {
+  const emote = (e.target as HTMLElement).closest<HTMLElement>('[data-emote]');
+  if (emote) {
+    playSkinEmote(emote.getAttribute('data-emote') || '');
+    return;
+  }
   const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-anim]');
   const id = btn?.getAttribute('data-anim') as SkinAnimId | null;
   if (!id || !SKIN_ANIM_IDS.includes(id)) return;
@@ -8064,7 +8869,7 @@ function renderCapesList(): void {
   html += capes.map(c => `
     <div class="cape-card ${c.id === selectedId ? 'active' : ''}" data-cape-id="${c.id}">
       ${isDeletableCapeId(c.id) ? '<button class="cape-delete-btn" data-cape-id="'+c.id+'" title="'+t('btn.delete')+'"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M1.5 3h9M4.5 1.5h3M2 3v7.5a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V3M5 4.5v4.5M7 4.5v4.5" stroke="rgba(255,255,255,0.4)" stroke-width="1.2" stroke-linecap="round"/></svg></button>' : ''}
-      <canvas class="skin-card-canvas" width="${PREVIEW_SIZE.w}" height="${PREVIEW_SIZE.h}" data-cape-preview="${c.id}"></canvas>
+      <div class="skin-card-shot"><canvas class="skin-card-canvas" width="${PREVIEW_SIZE.w}" height="${PREVIEW_SIZE.h}" data-cape-preview="${c.id}"></canvas></div>
       <div class="cape-card-name">${c.name}</div>
     </div>
   `).join('');
@@ -8163,17 +8968,155 @@ document.getElementById('home-last-build')?.addEventListener('click', () => {
 });
 
 document.getElementById('tb-tasks-list')?.addEventListener('click', (e) => {
-  const cancel = (e.target as HTMLElement).closest<HTMLElement>('[data-task-cancel]');
-  const dismiss = (e.target as HTMLElement).closest<HTMLElement>('[data-task-dismiss]');
-  if (!cancel && !dismiss) return;
+  const target = e.target as HTMLElement;
+  const pause = target.closest<HTMLElement>('[data-task-pause]');
+  const cancel = target.closest<HTMLElement>('[data-task-cancel]');
+  const dismiss = target.closest<HTMLElement>('[data-task-dismiss]');
+  if (!pause && !cancel && !dismiss) return;
   e.preventDefault();
   e.stopPropagation();
+  if (pause) {
+    void toggleDownloadPause();
+    return;
+  }
   if (cancel) {
     const id = cancel.getAttribute('data-task-cancel') || '';
     void cancelLauncherTask(id);
     return;
   }
   dismissLauncherTask(dismiss?.getAttribute('data-task-dismiss') || '');
+});
+
+async function toggleDownloadPause(): Promise<void> {
+  if (downloadsPaused) {
+    const result = await api?.resumeDownloads?.();
+    if (result?.ok) downloadsPaused = false;
+  } else {
+    const result = await api?.pauseDownloads?.();
+    if (result?.ok) downloadsPaused = true;
+  }
+  renderLauncherTasks();
+}
+
+let netCheckToken = 0;
+
+function openNetCheck(): void {
+  document.getElementById('modal-net')?.classList.remove('hidden');
+  void runNetCheck();
+}
+
+function closeNetCheck(): void {
+  document.getElementById('modal-net')?.classList.add('hidden');
+  netCheckToken += 1;
+}
+
+function probeHost(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+interface NetLine {
+  name: string;
+  hosts: string[];
+}
+
+function netLines(): NetLine[] {
+  const base = getApiBase().replace(/\/$/, '');
+  const apiHost = probeHost(base.startsWith('http') ? base : `https://${base}`);
+  const lines: NetLine[] = [
+    { name: 'API', hosts: [apiHost] },
+    { name: t('tasks.netMoscow'), hosts: ['@moscow'] },
+  ];
+  // Европа — тот же хост, что и API, когда маршрут уже европейский.
+  if (apiHost !== 'eu.uprojects.site') lines.push({ name: t('tasks.netEurope'), hosts: ['eu.uprojects.site'] });
+  lines.push(
+    {
+      name: 'Minecraft',
+      hosts: [
+        'piston-meta.mojang.com',
+        'launchermeta.mojang.com',
+        'sessionserver.mojang.com',
+        'resources.download.minecraft.net',
+        'libraries.minecraft.net',
+      ],
+    },
+    { name: 'Modrinth', hosts: ['api.modrinth.com', 'cdn.modrinth.com'] },
+    { name: 'Ely.by', hosts: ['authserver.ely.by', 'skinsystem.ely.by'] },
+  );
+  return lines;
+}
+
+function worstProbe(values: Array<number | null | undefined>): number | null | undefined {
+  if (values.some((value) => value === undefined)) return undefined;
+  const nums = values.filter((value): value is number => typeof value === 'number');
+  if (!nums.length) return null;
+  return Math.max(...nums);
+}
+
+function paintNetCheck(rows: Array<{ name: string; ms: number | null | undefined }>, downloadsOk: boolean | null): void {
+  const summary = document.getElementById('net-check-summary');
+  const groups = document.getElementById('net-check-groups');
+  if (summary) {
+    summary.textContent = downloadsOk == null ? t('tasks.checking') : t(downloadsOk ? 'tasks.netDownloadsOk' : 'tasks.netDownloadsBad');
+    summary.classList.toggle('is-ok', downloadsOk === true);
+    summary.classList.toggle('is-bad', downloadsOk === false);
+  }
+  if (!groups) return;
+  groups.innerHTML = rows.map((row) => {
+    const pending = row.ms === undefined;
+    const online = typeof row.ms === 'number';
+    const tone = pending ? 'wait' : srvTone(online, row.ms);
+    const time = pending ? '…' : online ? t('tasks.netMs', { ms: row.ms ?? 0 }) : t('tasks.netNoReply');
+    const bad = row.ms === null ? ' is-bad' : '';
+    return `<div class="net-check-row"><span>${escapeHtml(row.name)}</span><b class="scat-stat-ping${bad}" data-tone="${tone}"><span class="net-check-ms">${escapeHtml(time)}</span>${srvPingSvg(tone)}</b></div>`;
+  }).join('');
+}
+
+async function runNetCheck(): Promise<void> {
+  const token = ++netCheckToken;
+  const lines = netLines();
+  const hosts = lines.flatMap((line) => line.hosts);
+  paintNetCheck(lines.map((line) => ({ name: line.name, ms: undefined })), null);
+  const times = await api?.probeRtt?.(hosts).catch(() => null);
+  if (token !== netCheckToken) return;
+  let cursor = 0;
+  const byHost = new Map<string, number | null>();
+  for (const host of hosts) {
+    const value = Array.isArray(times) ? times[cursor] : null;
+    cursor += 1;
+    byHost.set(host, typeof value === 'number' ? value : null);
+  }
+  const rows = lines.map((line) => ({
+    name: line.name,
+    ms: worstProbe(line.hosts.map((host) => byHost.get(host) ?? null)),
+  }));
+  const piston = byHost.get('piston-meta.mojang.com');
+  const files = ['launchermeta.mojang.com', 'resources.download.minecraft.net', 'libraries.minecraft.net'];
+  paintNetCheck(rows, typeof piston === 'number' && files.some((host) => typeof byHost.get(host) === 'number'));
+}
+
+function netCheckReport(): string {
+  const summary = document.getElementById('net-check-summary')?.textContent || '';
+  const lines = [summary];
+  document.querySelectorAll<HTMLElement>('#net-check-groups .net-check-row').forEach((row) => {
+    lines.push(`${row.querySelector('span')?.textContent || ''}: ${row.querySelector('.net-check-ms')?.textContent || ''}`);
+  });
+  return lines.filter(Boolean).join('\n');
+}
+
+document.getElementById('modal-net-close')?.addEventListener('click', () => closeNetCheck());
+document.getElementById('modal-net')?.addEventListener('click', (event) => {
+  if (event.target === event.currentTarget) closeNetCheck();
+});
+document.getElementById('net-check-again')?.addEventListener('click', () => {
+  void runNetCheck();
+});
+document.getElementById('net-check-copy')?.addEventListener('click', () => {
+  const text = netCheckReport();
+  if (text) void navigator.clipboard?.writeText(text);
 });
 
 function setTasksMenuOpen(open: boolean): void {
@@ -8230,6 +9173,26 @@ document.getElementById('about-close')?.addEventListener('click', () => closeMod
 /* ===== SETTINGS TABS ===== */
 
 const settingsTabs = document.querySelectorAll<HTMLElement>('.stngs-sidebar [data-settings-tab]');
+
+function showSettingsSection(tab: HTMLElement): void {
+  const slot = document.getElementById('settings-section-title');
+  const id = tab.getAttribute('data-settings-tab');
+  const src = document.querySelector<HTMLElement>(`.stngs-panel[data-settings-panel="${id}"] .stngs-panel-title`);
+  if (!slot) return;
+  if (shellQueryOpen('settings-search')) {
+    shellWriteSearchHeading(slot);
+    return;
+  }
+  const key = src?.getAttribute('data-i18n');
+  if (key) {
+    slot.setAttribute('data-i18n', key);
+    slot.textContent = tr(key);
+  } else {
+    slot.removeAttribute('data-i18n');
+    slot.textContent = (src?.textContent || '').trim();
+  }
+}
+
 settingsTabs.forEach(tab => {
   tab.addEventListener('click', () => {
     const target = tab.getAttribute('data-settings-tab');
@@ -8237,9 +9200,195 @@ settingsTabs.forEach(tab => {
     document.querySelectorAll<HTMLElement>('.stngs-panel').forEach(p => {
       p.classList.toggle('active', p.getAttribute('data-settings-panel') === target);
     });
+    showSettingsSection(tab);
     if (target === 'launch') void refreshJavaManager();
     if (target === 'bug') void loadBugTags();
+    syncWallpaperPickerPlayback(target === 'appearance');
   });
+});
+
+// Поиск идёт по опциям раздела. Совпадения — карточки, а не скрытые строки.
+// Ключ карточки держит саму строку: номера с прошлого запроса иначе указывают на другую опцию.
+const shellHitRows = new Map<string, HTMLElement>();
+
+function filterShell(root: HTMLElement, query: string, tabAttr: string, panelAttr: string): void {
+  const q = query.trim().toLowerCase();
+  root.querySelectorAll<HTMLElement>(
+    `[${tabAttr}], .stngs-nav-sep, .stngs-group, .stngs-setting-row, .be-field, .bug-field, .be-checkbox`,
+  ).forEach((el) => { el.hidden = false; });
+  const host = root.querySelector<HTMLElement>(tabAttr === 'data-settings-tab' ? '.stngs-content' : '.build-editor-content');
+  if (!host) return;
+  const box = shellResultsBox(host, root, tabAttr);
+  if (!q) {
+    host.classList.remove('is-searching');
+    box.hidden = true;
+    box.innerHTML = '';
+    shellSearchHeading(tabAttr, false);
+    return;
+  }
+  host.classList.add('is-searching');
+  shellSearchHeading(tabAttr, true);
+  box.hidden = false;
+  root.querySelectorAll<HTMLElement>('[data-opt-key]').forEach((el) => { delete el.dataset.optKey; });
+  const cards: string[] = [];
+  let n = 0;
+  const stamp = `${tabAttr}-${Date.now()}`;
+  root.querySelectorAll<HTMLElement>(`[${panelAttr}]`).forEach((panel) => {
+    const id = panel.getAttribute(panelAttr) || '';
+    const tab = root.querySelector<HTMLElement>(`[${tabAttr}="${CSS.escape(id)}"]`);
+    if (!tab) return;
+    const section = (tab.querySelector('span')?.textContent || '').replace(/\s+/g, ' ').trim();
+    const icon = tab.querySelector('svg')?.outerHTML || '';
+    panel.querySelectorAll<HTMLElement>('.stngs-setting-row, .be-field, .bug-field, .be-checkbox').forEach((row) => {
+      if (row.closest('.stngs-setting-row, .be-field, .bug-field, .be-checkbox') !== row) return;
+      if (!shellRowOn(row)) return;
+      const hay = shellRowHay(row);
+      if (!hay.title) return;
+      if (!hay.text.includes(q)) return;
+      const parts = { title: hay.title, desc: hay.desc };
+      const key = `${stamp}-${n++}`;
+      shellHitRows.set(key, row);
+      const meta = parts.desc ? `${section} · ${parts.desc}` : section;
+      cards.push(
+        `<button type="button" class="form-shell-hit" data-tab="${shellEsc(id)}" data-opt="${shellEsc(key)}">` +
+        `<span class="form-shell-hit__icon">${icon}</span>` +
+        `<span class="form-shell-hit__body">` +
+        `<span class="form-shell-hit__title">${shellEsc(parts.title)}</span>` +
+        `<span class="form-shell-hit__meta">${shellEsc(meta)}</span>` +
+        `</span></button>`,
+      );
+    });
+  });
+  box.innerHTML = cards.length
+    ? cards.join('')
+    : `<div class="form-shell-results__empty">${shellEsc(tr('stngs.searchEmpty'))}</div>`;
+}
+
+function shellResultsBox(host: HTMLElement, root: HTMLElement, tabAttr: string): HTMLElement {
+  let box = host.querySelector<HTMLElement>(':scope > .form-shell-results');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'form-shell-results';
+    box.hidden = true;
+    host.prepend(box);
+  }
+  if (host.dataset.searchBound !== '1') {
+    host.dataset.searchBound = '1';
+    host.addEventListener('click', (event) => {
+      const hit = (event.target as HTMLElement).closest<HTMLElement>('.form-shell-hit');
+      if (!hit || !host.contains(hit)) return;
+      const row = shellHitRows.get(hit.dataset.opt || '') || null;
+      const inputId = tabAttr === 'data-settings-tab' ? 'settings-search' : 'build-editor-search';
+      const input = document.getElementById(inputId) as HTMLInputElement | null;
+      if (input) input.value = '';
+      filterShell(root, '', tabAttr, tabAttr === 'data-settings-tab' ? 'data-settings-panel' : 'data-be-panel');
+      const tab = root.querySelector<HTMLElement>(`[${tabAttr}="${CSS.escape(hit.dataset.tab || '')}"]`);
+      tab?.click();
+      root.querySelectorAll<HTMLElement>('.is-hit').forEach((el) => el.classList.remove('is-hit'));
+      window.requestAnimationFrame(() => {
+        row?.scrollIntoView({ block: 'center' });
+        row?.classList.add('is-hit');
+        window.setTimeout(() => row?.classList.remove('is-hit'), 1600);
+      });
+    });
+  }
+  return box;
+}
+
+function shellQueryOpen(inputId: string): boolean {
+  const input = document.getElementById(inputId) as HTMLInputElement | null;
+  return Boolean(input && input.value.trim());
+}
+
+function shellWriteSearchHeading(slot: HTMLElement): void {
+  slot.setAttribute('data-i18n', 'stngs.searchResults');
+  slot.textContent = tr('stngs.searchResults');
+}
+
+function shellSearchHeading(tabAttr: string, on: boolean): void {
+  const settings = tabAttr === 'data-settings-tab';
+  const slot = document.getElementById(settings ? 'settings-section-title' : 'build-section-title');
+  if (!slot) return;
+  if (on) {
+    shellWriteSearchHeading(slot);
+    return;
+  }
+  if (settings) {
+    const panel = document.querySelector<HTMLElement>('.stngs-panel.active');
+    const panelId = panel?.getAttribute('data-settings-panel') || '';
+    const tab = document.querySelector<HTMLElement>('.stngs-sidebar [data-settings-tab].active')
+      || (panelId
+        ? document.querySelector<HTMLElement>(`.stngs-sidebar [data-settings-tab="${CSS.escape(panelId)}"]`)
+        : null);
+    if (tab) showSettingsSection(tab);
+    return;
+  }
+  const active = document.querySelector<HTMLElement>('.be-tab[data-be-tab].active');
+  const id = active?.getAttribute('data-be-tab') || '';
+  const title = document.querySelector<HTMLElement>(`.be-panel[data-be-panel="${CSS.escape(id)}"] .be-panel-title`);
+  const key = title?.getAttribute('data-i18n');
+  if (key) {
+    slot.setAttribute('data-i18n', key);
+    slot.textContent = tr(key);
+  } else {
+    slot.removeAttribute('data-i18n');
+    slot.textContent = (title?.textContent || '').trim();
+  }
+}
+
+function shellRowOn(row: HTMLElement): boolean {
+  if (row.closest('.win-only') && !document.body.classList.contains('platform-win32')) return false;
+  if (row.closest('.linux-only') && !document.body.classList.contains('platform-linux')) return false;
+  return true;
+}
+
+const shellHayCache = new WeakMap<HTMLElement, { title: string; desc: string; text: string }>();
+
+function shellRowHay(row: HTMLElement): { title: string; desc: string; text: string } {
+  const hit = shellHayCache.get(row);
+  if (hit) return hit;
+  const parts = shellOptionParts(row);
+  const packed = { title: parts.title, desc: parts.desc, text: `${parts.title} ${parts.desc}`.toLowerCase() };
+  shellHayCache.set(row, packed);
+  return packed;
+}
+
+function shellOptionParts(row: HTMLElement): { title: string; desc: string } {
+  if (row.classList.contains('be-checkbox')) {
+    return { title: (row.textContent || '').replace(/\s+/g, ' ').trim(), desc: '' };
+  }
+  const titled = row.querySelector<HTMLElement>('.stngs-setting-label > span');
+  if (titled) {
+    const hint = row.querySelector<HTMLElement>('.stngs-setting-hint');
+    return {
+      title: (titled.textContent || '').replace(/\s+/g, ' ').trim(),
+      desc: (hint?.textContent || '').replace(/\s+/g, ' ').trim(),
+    };
+  }
+  const own = row.querySelector<HTMLElement>(':scope > label, :scope > span');
+  const field = row.querySelector<HTMLInputElement | HTMLTextAreaElement>('input[placeholder], textarea[placeholder]');
+  return {
+    title: (own?.textContent || '').replace(/\s+/g, ' ').trim(),
+    desc: (field?.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim(),
+  };
+}
+
+function shellEsc(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] || ch
+  ));
+}
+
+let settingsSearchTimer = 0;
+document.getElementById('settings-search')?.addEventListener('input', (event) => {
+  const root = document.getElementById('modal-settings');
+  if (!root) return;
+  const value = (event.target as HTMLInputElement).value;
+  window.clearTimeout(settingsSearchTimer);
+  // Не пересобираем карточки на каждый символ: ждём паузу в наборе.
+  settingsSearchTimer = window.setTimeout(() => {
+    filterShell(root, value, 'data-settings-tab', 'data-settings-panel');
+  }, 80);
 });
 
 /* ===== Отчёт о баге и вход в трекер с сайта ===== */
@@ -8568,8 +9717,8 @@ document.getElementById('btn-menu')?.addEventListener('click', (e) => {
   setTasksMenuOpen(false);
   const rect = btn.getBoundingClientRect();
   ctxMenu.style.left = 'auto';
-  ctxMenu.style.right = (window.innerWidth - rect.right) + 'px';
-  ctxMenu.style.top = (rect.bottom + 4) + 'px';
+  ctxMenu.style.right = `${fixedPx(window.innerWidth - rect.right)}px`;
+  ctxMenu.style.top = `${fixedPx(rect.bottom + 4)}px`;
   setClientMenuOpen(true);
 });
 
@@ -8643,6 +9792,7 @@ function applyAccent(accent: string): void {
   document.documentElement.style.setProperty('--on-accent', onAccent);
   document.documentElement.style.setProperty('--on-accent-rgb', onRgb);
   document.documentElement.setAttribute('data-accent-fg', lum > 0.48 ? 'dark' : 'light');
+  syncSkinViewerBackground();
 
   const theme = THEME_ACCENTS[accent];
   if (theme) document.documentElement.setAttribute('data-theme', theme);
@@ -8927,6 +10077,10 @@ settingSave('setting-discord-rpc', 'discord-rpc');
 settingSave('setting-check-updates-start', 'check-updates-start');
 settingSave('setting-mods-page-size', 'mods-page-size');
 settingSave('setting-skin-viewer-debug', 'skin-viewer-debug');
+settingSave('setting-new-year', 'new-year');
+document.getElementById('setting-new-year')?.addEventListener('change', () => {
+  applyNewYearMode();
+});
 
 // «Сворачивать» и «Оставлять открытым» — взаимоисключающие; держим в инверсии
 (() => {
@@ -9094,40 +10248,91 @@ function writeHomeWall(choice: HomeWallChoice): void {
   localStorage.setItem(HOME_WALL_KEY, JSON.stringify(choice));
 }
 
+/** Electron грузит страницу с file:// и отдаёт свой фон схемой wall://. Rust открывает ту же страницу по http, там файл лежит в /wallpapers/. */
+function homeWallFileUrl(name: string): string {
+  const encoded = encodeURIComponent(name);
+  if (location.protocol === 'http:' || location.protocol === 'https:') return `/wallpapers/${encoded}`;
+  return `wall://local/${encoded}`;
+}
+
+/** Пропавший свой файл не должен оставлять главную чёрной: возвращаем ролик из набора. */
+function fallBackHomeWall(): void {
+  const choice = readHomeWall();
+  if (choice.kind !== 'custom') return;
+  writeHomeWall({ kind: 'builtin', id: '1' });
+  applyHomeWallpaper();
+}
+
+function syncWallpaperPickerPlayback(play: boolean): void {
+  // Встроенные карточки — лёгкие JPEG. Ролик остаётся только у своего видео, и то после открытия настроек.
+  document.querySelectorAll<HTMLVideoElement>('#wallpaper-grid video').forEach((video) => {
+    if (!play) {
+      video.pause();
+      return;
+    }
+    if (video.preload === 'none') video.preload = 'metadata';
+    if (!video.getAttribute('src') && video.dataset.src) video.src = video.dataset.src;
+    if (video.readyState < 2) video.load();
+  });
+}
+
 function paintWallpaperPicker(): void {
   const grid = document.getElementById('wallpaper-grid');
   if (!grid) return;
   const choice = readHomeWall();
   const custom = readHomeWallCustom();
+  const stamp = `${choice.kind}:${choice.kind === 'builtin' ? choice.id : choice.name}:${custom ? `${custom.name}:${custom.media}` : ''}`;
+  if (grid.dataset.stamp === stamp && grid.childElementCount) {
+    grid.querySelectorAll<HTMLElement>('[data-wall]').forEach((card) => {
+      const id = card.dataset.wall || '';
+      const on = id === 'custom' ? choice.kind === 'custom' : choice.kind === 'builtin' && choice.id === id;
+      card.classList.toggle('is-on', on);
+    });
+    return;
+  }
   const cards = HOME_WALL_BUILTIN.map((id, index) => {
     const on = choice.kind === 'builtin' && choice.id === id;
+    // Превью — отдельный JPEG, ролик набора в сетку не грузим.
     return `<button type="button" class="wallpaper-card${on ? ' is-on' : ''}" data-wall="${id}" title="${index + 1}">
-      <video muted preload="metadata" src="../../assets/VideoWallpapers/${id}.mp4"></video>
+      <img alt="" decoding="async" src="../../assets/VideoWallpapers/${id}.jpg">
       <span class="wallpaper-card__label">${index + 1}</span>
     </button>`;
   });
   if (custom) {
     const on = choice.kind === 'custom';
     const face = custom.media === 'image'
-      ? `<img alt="" src="wall://local/${encodeURIComponent(custom.name)}">`
-      : `<video muted preload="metadata" src="wall://local/${encodeURIComponent(custom.name)}"></video>`;
+      ? `<img alt="" decoding="async" src="${homeWallFileUrl(custom.name)}">`
+      : `<video muted preload="none" data-src="${homeWallFileUrl(custom.name)}"></video>`;
     cards.push(`<button type="button" class="wallpaper-card${on ? ' is-on' : ''}" data-wall="custom">
       ${face}
       <span class="wallpaper-card__label">${t('stngs.wallpaperCustom')}</span>
     </button>`);
   }
+  grid.dataset.stamp = stamp;
   grid.innerHTML = cards.join('');
   grid.querySelectorAll<HTMLVideoElement>('video').forEach((video) => {
     video.addEventListener('loadeddata', () => {
       try { video.currentTime = 0.4; } catch { /* кадр ещё не готов */ }
     }, { once: true });
   });
+  const appearanceOn = Boolean(document.querySelector('.stngs-panel.active[data-settings-panel="appearance"]'));
+  const settingsOpen = !document.getElementById('modal-settings')?.classList.contains('hidden');
+  syncWallpaperPickerPlayback(settingsOpen && appearanceOn);
 }
 
 function applyHomeWallpaper(): void {
   const video = document.getElementById('home-video-bg') as HTMLVideoElement | null;
   const image = document.getElementById('home-image-bg') as HTMLImageElement | null;
   if (!video) return;
+  if (video.dataset.wallWatch !== '1') {
+    video.dataset.wallWatch = '1';
+    video.addEventListener('error', () => {
+      if (video.dataset.wallKind === 'video' && video.getAttribute('src')) fallBackHomeWall();
+    });
+    image?.addEventListener('error', () => {
+      if (!image.hidden && image.getAttribute('src')) fallBackHomeWall();
+    });
+  }
   const choice = readHomeWall();
   if (choice.kind === 'custom' && choice.media === 'image') {
     video.pause();
@@ -9136,7 +10341,7 @@ function applyHomeWallpaper(): void {
     video.hidden = true;
     if (image) {
       image.hidden = false;
-      const next = `wall://local/${encodeURIComponent(choice.name)}`;
+      const next = homeWallFileUrl(choice.name);
       if (image.getAttribute('src') !== next) {
         image.removeAttribute('src');
         image.src = next;
@@ -9151,7 +10356,7 @@ function applyHomeWallpaper(): void {
     video.dataset.wallKind = 'video';
     const src = choice.kind === 'builtin'
       ? `../../assets/VideoWallpapers/${choice.id}.mp4`
-      : `wall://local/${encodeURIComponent(choice.name)}`;
+      : homeWallFileUrl(choice.name);
     if (video.getAttribute('src') !== src) {
       video.removeAttribute('src');
       video.src = src;
@@ -9224,6 +10429,30 @@ if (uiSfxToggle) {
   setUiSfxEnabled(uiSfxToggle.checked);
 }
 
+// ===== Новогодний режим (снег в окне и в 3D-вьювере, шапка на голове) =====
+const NEW_YEAR_KEY = 'Undefined Client-new-year';
+
+function newYearEnabled(): boolean {
+  return localStorage.getItem(NEW_YEAR_KEY) === 'true';
+}
+
+function winterHatAsset(name: string): string {
+  return new URL(`../../assets/new-year/${name}`, window.location.href).href;
+}
+
+/** Шапка надета ровно тогда, когда включён новогодний режим. */
+function applyNewYearMode(): void {
+  const on = newYearEnabled();
+  const snow = on && !document.documentElement.classList.contains('animations-off');
+  document.documentElement.classList.toggle('ny-on', on);
+  if (skinViewer && !skinViewer.disposed) {
+    skinViewer.setWinterSnow(snow);
+    skinViewer.setWinterHat(on);
+  }
+}
+
+localStorage.removeItem('Undefined Client-new-year-hat');
+
 // Animations toggle
 const animationsToggle = document.getElementById('setting-animations') as HTMLInputElement | null;
 if (animationsToggle) {
@@ -9232,9 +10461,11 @@ if (animationsToggle) {
   const animOn = animStored !== null ? animStored === 'true' : true;
   animationsToggle.checked = animOn;
   document.documentElement.classList.toggle('animations-off', !animOn);
+  applyNewYearMode();
   animationsToggle.addEventListener('change', () => {
     document.documentElement.classList.toggle('animations-off', !animationsToggle.checked);
     localStorage.setItem(animKey, String(animationsToggle.checked));
+    applyNewYearMode();
   });
 }
 
@@ -9278,6 +10509,7 @@ if (uiScaleSegments && uiScaleLabel) {
     document.body.style.zoom = String(v / 100);
     // Кастомный caret вне zoom — сразу пересчитать позицию
     if (typeof syncCustomCaret === 'function') syncCustomCaret();
+    document.dispatchEvent(new Event('uclient-ui-scale'));
   };
 
   const snapScale = (raw: number): number => {
@@ -9371,11 +10603,44 @@ function loadTheme(): void {
   settingLoad('setting-check-updates-start', 'check-updates-start', true);
   settingLoad('setting-mods-page-size', 'mods-page-size', '20');
   settingLoad('setting-skin-viewer-debug', 'skin-viewer-debug', false);
+  settingLoad('setting-new-year', 'new-year', false);
   ensureSkinDebugOptionsUi();
   applySkinViewerDebugSetting();
+  applyNewYearMode();
   applyLanguageSelectLabels();
   initCustomSelects();
   bindAiAccessSettingsUi();
+  void initConnectionRouteSetting();
+}
+
+function paintRegionPing(moscow: number | null, europe: number | null): void {
+  const el = document.getElementById('setting-route-ping');
+  if (!el) return;
+  const fmt = (ms: number | null) => (ms != null && ms > 0 ? `${Math.round(ms)} мс` : '—');
+  el.textContent = `Москва ${fmt(moscow)} · Европа ${fmt(europe)}`;
+}
+
+function initConnectionRouteSetting(): void {
+  const select = document.getElementById('setting-connection-route') as HTMLSelectElement | null;
+  const wrap = select?.closest<HTMLElement>('.stngs-select-wrap');
+  if (!select || !wrap) return;
+  paintRegionPing(null, null);
+  void api?.regionRtt?.().then((row) => {
+    const moscow = Number(row?.moscow);
+    const europe = Number(row?.europe);
+    paintRegionPing(
+      Number.isFinite(moscow) && moscow > 0 ? moscow : null,
+      Number.isFinite(europe) && europe > 0 ? europe : null,
+    );
+  }).catch(() => paintRegionPing(null, null));
+  void api?.getConnectionRoute?.().then((route) => {
+    if (route === 'ru' || route === 'eu') select.value = route;
+    syncSelectUI(wrap);
+  });
+  select.addEventListener('change', () => {
+    const route = select.value === 'eu' ? 'eu' : 'ru';
+    void api?.setConnectionRoute?.(route);
+  });
 }
 
 document.getElementById('quick-launch')?.addEventListener('click', async () => {
@@ -9420,13 +10685,33 @@ function applyLaunchBehavior(): void {
   }
 }
 
-function showLaunchProgress(status: string): void {
+function dropStaleDownloadErrors(): void {
+  for (const [id, task] of [...launcherTasks]) {
+    if (!task.settled) continue;
+    const text = `${task.stage || ''} ${task.detail || ''}`;
+    if (text.includes('Promise.prototype.then')) launcherTasks.delete(id);
+  }
+}
+
+function showLaunchProgress(status: string, title?: string): void {
+  dropStaleDownloadErrors();
+  foldPipelineCards();
+  const install = launcherTasks.get('install');
+  if (install && !install.settled) {
+    upsertLauncherTask({ ...install, stage: status || install.stage, cancellable: true });
+    return;
+  }
+  const current = launcherTasks.get('launch');
   upsertLauncherTask({
     id: 'launch',
-    title: t('tasks.launch'),
+    title: title || current?.title || t('tasks.launch'),
     stage: status,
-    percent: null,
-    detail: '',
+    percent: current?.percent ?? null,
+    detail: current?.detail || '',
+    cancellable: true,
+    tone: 'download',
+    stageId: current?.stageId,
+    visited: current?.visited,
   });
 }
 
@@ -9462,6 +10747,17 @@ async function ensureGamepadMod(build: Build): Promise<void> {
   await downloadModToBuild(projectId, build.id);
 }
 
+async function stopRunningBuild(build: Build): Promise<void> {
+  if (!api?.stopGame) return;
+  updateStatus(t('status.stopping', { name: build.name }));
+  const res = await api.stopGame(build.id);
+  if (!res?.ok) {
+    updateStatus(t('status.stopFailed'));
+    return;
+  }
+  updateStatus(t('status.stopped', { name: build.name }));
+}
+
 async function launchBuild(build: Build, server?: { ip: string; port: number; name?: string }): Promise<void> {
   const fromGamepad = takeGamepadLaunch();
   if (!(await requireAccount())) return;
@@ -9474,7 +10770,7 @@ async function launchBuild(build: Build, server?: { ip: string; port: number; na
   if (fromGamepad) await ensureGamepadMod(build);
 
   updateStatus(t('status.launching', { name: build.name }));
-  showLaunchProgress(t('status.launching', { name: build.name }));
+  showLaunchProgress(t('status.launching', { name: build.name }), build.name);
   if (!api?.launch) {
     clearLauncherTask('launch');
     updateStatus(t('status.launcherUnavailable'));
@@ -9777,7 +11073,67 @@ function modsSkeletonHtml(count = 8): string {
 
 /* ===== SAVED ACCOUNTS ===== */
 
+let accountCardViewer: SkinViewEngine | null = null;
+let accountCardSkin = '';
+
+/** Крупная карточка текущего аккаунта: рендер персонажа, счётчики и тип входа. */
+async function paintAccountCard(): Promise<void> {
+  const nameEl = document.getElementById('acc-card-name');
+  const typeEl = document.getElementById('acc-card-type');
+  const friendsEl = document.getElementById('acc-card-friends');
+  const postsEl = document.getElementById('acc-card-posts');
+  const likesEl = document.getElementById('acc-card-likes');
+  const canvas = document.getElementById('acc-card-skin') as HTMLCanvasElement | null;
+  if (!nameEl || !typeEl || !canvas) return;
+  const acc = currentAccount;
+  nameEl.textContent = acc?.username || 'Аккаунт';
+  const isEly = acc?.meta?.type === 'yggdrasil' || acc?.type === 'yggdrasil';
+  const isMsa = acc?.meta?.type === 'msa' || acc?.type === 'msa';
+  typeEl.textContent = isEly ? 'Ely.by' : isMsa ? 'Microsoft' : 'Офлайн';
+  const stats = await loadAccountStageStats(acc);
+  if (friendsEl) friendsEl.textContent = String(stats.friends);
+  if (postsEl) postsEl.textContent = String(stats.posts);
+  let likes = 0;
+  try {
+    const sessionUser = await ensureStageMessenger();
+    if (sessionUser?.id && api?.messengerRequest) {
+      const res = await api.messengerRequest({ path: `/social/users/${encodeURIComponent(String(sessionUser.id))}/stats` });
+      likes = Number(res?.data?.stats?.likeCount || 0);
+    }
+  } catch { /* счётчик лайков необязателен */ }
+  if (likesEl) likesEl.textContent = String(likes);
+  // Холст в скрытом попапе даёт пустой WebGL: рисуем только когда карточка уже открыта.
+  if (!document.getElementById('account-popup')?.classList.contains('open')) return;
+  const skinUrl = await accountCardSkinUrl(acc, isEly, isMsa);
+  if (!skinUrl) return;
+  // Тот же бюст, что у карточек каталога скинов: общий preview-движок и кадр по пояс.
+  queueCardPreview(canvas, skinUrl, null, SKIN_CARD_YAW);
+}
+
+/** Скин карточки: сначала надетый в лаунчере, затем текстура аккаунта. */
+async function accountCardSkinUrl(acc: any, isEly: boolean, isMsa: boolean): Promise<string> {
+  const activeId = getActiveSkinId();
+  const active = activeId ? savedSkins.find((skin) => skin.id === activeId && skin.dataUrl) : null;
+  if (active?.dataUrl) return active.dataUrl;
+  const uuid = String(acc?.uuid || '').replace(/-/g, '').toLowerCase();
+  const local = savedSkins.find((skin) => skin.dataUrl && (skin.id === `license-skin-${uuid}` || skin.id === `ely-skin-${uuid}`));
+  if (local?.dataUrl) return local.dataUrl;
+  if (!uuid || !api?.getSkinData || !(isEly || isMsa)) return '';
+  try {
+    const data = await api.getSkinData(uuid, isEly ? ELY_AUTH_SERVER : undefined);
+    let skinUrl = data?.skinUrl || '';
+    if (skinUrl && api.fetchSkinImage) {
+      const b64 = await api.fetchSkinImage(skinUrl);
+      if (b64) skinUrl = `data:image/png;base64,${b64}`;
+    }
+    return skinUrl;
+  } catch {
+    return '';
+  }
+}
+
 async function renderSavedAccounts(): Promise<void> {
+  void paintAccountCard();
   const list = document.getElementById('acc-popup-list');
   if (!list || !api?.loadAccounts) return;
   const accounts = await api.loadAccounts();
@@ -9787,17 +11143,24 @@ async function renderSavedAccounts(): Promise<void> {
   }
   list.innerHTML = accounts.map((a: any) => {
     const isEly = a.meta?.type === 'yggdrasil';
+    const offline = accountRecordOffline(a);
     const avatar = accountAvatarSources(a);
     const typeLabel = isEly ? t('acc.ely') : (a.meta?.type === 'msa' ? t('acc.license') : t('acc.offline'));
-    return `
-    <div class="acc-popup-row${a.uuid === currentAccount.uuid ? ' selected' : ''}" data-uuid="${a.uuid}">
-      <div class="acc-popup-row-avatar">
-        <img ${isEly ? '' : `src="${avatar.primary}" data-fallback="${avatar.fallback}"`} alt="" style="display:none;" onload="this.style.display=''">
+    // Офлайн: силуэт не рисуем, голову Steve подставит resolve ниже.
+    const fallbackSvg = offline ? '' : `
         <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
           <rect x="2" y="2" width="28" height="28" rx="2" fill="#7BD4B7"/>
           <circle cx="16" cy="12" r="5" fill="#2A2A2A"/>
           <ellipse cx="16" cy="24" rx="8" ry="6" fill="#2A2A2A"/>
-        </svg>
+        </svg>`;
+    const initialSrc = !offline && !isEly
+      ? `src="${avatar.primary}" data-fallback="${avatar.fallback}"`
+      : '';
+    return `
+    <div class="acc-popup-row${a.uuid === currentAccount.uuid ? ' selected' : ''}" data-uuid="${a.uuid}">
+      <div class="acc-popup-row-avatar">
+        <img data-uc-keep="1" ${initialSrc} alt="" draggable="false" style="display:none;" onload="this.style.display=''">
+        ${fallbackSvg}
       </div>
       <div class="acc-popup-row-info">
         <div class="acc-popup-row-name">${a.name}</div>
@@ -9816,17 +11179,15 @@ async function renderSavedAccounts(): Promise<void> {
   // Разметка списка собирается строкой, поэтому резерв вешаем уже на готовые узлы.
   list.querySelectorAll<HTMLImageElement>('.acc-popup-row-avatar img')
     .forEach(img => bindImageFallback(img));
-  // MSA/Ely: подменить mc-heads на голову из актуальной текстуры скина
+  // Та же декодированная голова, что на кнопке: MSA/Ely из скина, офлайн — Steve.
   accounts.forEach((a: any) => {
     const type = a.meta?.type || a.type;
-    if (type !== 'yggdrasil' && type !== 'msa') return;
+    if (type !== 'yggdrasil' && type !== 'msa' && !accountRecordOffline(a)) return;
     const row = list.querySelector<HTMLImageElement>(`.acc-popup-row[data-uuid="${a.uuid}"] img`);
     if (!row) return;
     resolveAccountHeadAvatar(a).then((avatar) => {
-      if (!avatar) return;
-      row.src = avatar;
-      row.style.display = 'block';
-      row.dataset.fallback = '';
+      if (!avatar || !row.isConnected) return;
+      revealAccountFace(row, avatar);
     }).catch(() => {});
   });
   list.querySelectorAll<HTMLElement>('.acc-popup-row').forEach(el => {
@@ -10295,6 +11656,14 @@ function ensureModsCatalog(): void {
   loadMods();
 }
 
+/** «fetch failed» — сырой текст Node, когда адрес сервера застрял в кэше. */
+function catalogNetText(error: string): string {
+  if (/fetch failed|failed to fetch|network error|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED/i.test(error)) {
+    return t('mods.loadErrorNet');
+  }
+  return error;
+}
+
 async function searchMods(query: string, category: string, append: boolean = false): Promise<void> {
   const grid = document.getElementById('mods-grid');
   if (!grid) return;
@@ -10324,7 +11693,7 @@ async function searchMods(query: string, category: string, append: boolean = fal
           modsData = [];
           modsTotal = 0;
           modsRenderedCount = 0;
-          grid.innerHTML = '<div style="padding:20px;text-align:center;color:rgba(255,255,255,0.3);font-weight:300;">' + t('mods.loadError') + ': ' + result.error + ' <button class="mods-retry-btn">' + t('btn.retry') + '</button></div>';
+          grid.innerHTML = '<div style="padding:20px;text-align:center;color:rgba(255,255,255,0.3);font-weight:300;">' + t('mods.loadError') + ': ' + catalogNetText(String(result.error)) + ' <button class="mods-retry-btn">' + t('btn.retry') + '</button></div>';
           grid.querySelector<HTMLButtonElement>('.mods-retry-btn')?.addEventListener('click', () => searchMods(modsQuery, currentCategory));
         }
         return;
@@ -10570,16 +11939,18 @@ function openVersionsDropdown(kind: 'game' | 'loader'): void {
   wrap.classList.add('open');
 
   const rect = btn.getBoundingClientRect();
-  const width = Math.max(rect.width, 170);
-  let left = rect.left;
-  if (left + width > window.innerWidth - 8) left = window.innerWidth - width - 8;
+  const z = uiZoom();
+  const width = Math.max(rect.width / z, 170);
+  let left = rect.left / z;
+  const viewW = window.innerWidth / z;
+  if (left + width > viewW - 8) left = viewW - width - 8;
   left = Math.max(8, left);
 
   document.body.appendChild(menu);
   menu.classList.add('is-portal');
   menu.style.position = 'fixed';
   menu.style.left = `${left}px`;
-  menu.style.top = `${rect.bottom + 6}px`;
+  menu.style.top = `${fixedPx(rect.bottom + 6)}px`;
   menu.style.minWidth = `${width}px`;
   menu.style.right = 'auto';
   menu.style.zIndex = '20000';
@@ -11568,6 +12939,8 @@ let shareProgressOff: (() => void) | null = null;
 let shareImportId = '';
 let shareImportBusy = false;
 let shareImportDone = false;
+/** После скачивания сборки друга сразу зайти на его мир. */
+let shareImportJoin: { ip: string; port: number; name?: string } | null = null;
 let shareImportProgressOff: (() => void) | null = null;
 
 function shareSetText(id: string, text: string): void {
@@ -11700,8 +13073,9 @@ function openBuildShareMenu(anchor: HTMLElement, build: Build): void {
   menu.hidden = false;
 
   const rect = anchor.getBoundingClientRect();
-  const menuW = Math.max(220, menu.offsetWidth || 220);
-  const menuH = menu.offsetHeight || 160;
+  const z = uiZoom();
+  const menuW = visualPx(Math.max(220, menu.offsetWidth || 220));
+  const menuH = visualPx(menu.offsetHeight || 160);
   let left = rect.left;
   let top = rect.bottom + 6;
   let placement: 'above' | 'below' = 'below';
@@ -11711,8 +13085,8 @@ function openBuildShareMenu(anchor: HTMLElement, build: Build): void {
     placement = 'above';
   }
   menu.dataset.placement = placement;
-  menu.style.left = `${Math.max(8, left)}px`;
-  menu.style.top = `${Math.max(8, top)}px`;
+  menu.style.left = `${fixedPx(Math.max(8, left))}px`;
+  menu.style.top = `${fixedPx(Math.max(8, top))}px`;
 
   // Перезапуск анимации после позиционирования
   void menu.offsetWidth;
@@ -11900,11 +13274,15 @@ function shareImportSetNote(text: string, kind: 'info' | 'error' = 'info'): void
   el.classList.toggle('error', kind === 'error');
 }
 
-async function openShareImportModal(id: string): Promise<void> {
+async function openShareImportModal(
+  id: string,
+  join?: { ip: string; port: number; name?: string } | null,
+): Promise<void> {
   if (shareImportBusy) {
     updateStatus(t('shareImport.busy'));
     return;
   }
+  shareImportJoin = join || null;
   shareImportId = id;
   shareImportDone = false;
   shareImportSetNote('', 'info');
@@ -12036,6 +13414,8 @@ async function confirmShareImport(): Promise<void> {
     }
   }) || null;
 
+  const joinAfter = shareImportJoin;
+  let importedId = '';
   try {
     const result = await api?.importInstanceShare?.(shareImportId);
     if (!result?.ok) {
@@ -12050,6 +13430,7 @@ async function confirmShareImport(): Promise<void> {
       return;
     }
     await loadBuilds();
+    importedId = String(result.build?.id || '');
     shareImportDone = true;
     shareImportSetProgress(1, t('shareImport.doneSub'));
     shareSetText('share-import-sub', t('shareImport.doneSub'));
@@ -12071,6 +13452,12 @@ async function confirmShareImport(): Promise<void> {
     shareImportProgressOff = null;
     clearLauncherTask('share-import');
   }
+  if (!importedId || !joinAfter) return;
+  shareImportJoin = null;
+  const build = savedBuilds.find((b) => b.id === importedId);
+  if (!build) return;
+  closeShareImportModal();
+  void launchBuild(build, { ip: joinAfter.ip, port: joinAfter.port, name: joinAfter.name });
 }
 
 document.getElementById('share-close')?.addEventListener('click', () => closeShareModal());
@@ -12756,6 +14143,10 @@ function openModal(id: string): void {
     modalCloseTimers.delete(id);
   }
   el.classList.remove('hidden', 'closing');
+  if (id === 'modal-settings') {
+    syncWallpaper();
+    syncWallpaperPickerPlayback(Boolean(document.querySelector('.stngs-panel.active[data-settings-panel="appearance"]')));
+  }
   // Считаем max среди уже видимых оверлеев — иначе versions может оказаться под details.
   let maxZ = modalZCounter;
   const considerZ = (node: HTMLElement) => {
@@ -12798,6 +14189,10 @@ function closeModal(id: string): void {
     el.classList.add('hidden');
     el.classList.remove('closing');
     el.style.removeProperty('z-index');
+    if (id === 'modal-settings') {
+      syncWallpaper();
+      syncWallpaperPickerPlayback(false);
+    }
   }, 120);
   modalCloseTimers.set(id, timer);
   if (PRESENCE_MODALS[id]) pushPresence(presenceTab);
@@ -12946,12 +14341,26 @@ document.addEventListener('keydown', (e) => {
 /* ── Modal: Build ── */
 
 function switchBeTab(tab: string): void {
-  document.querySelectorAll('.be-tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.be-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.be-tab[data-be-tab]').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.be-panel[data-be-panel]').forEach(p => p.classList.remove('active'));
   const tabEl = document.querySelector(`.be-tab[data-be-tab="${tab}"]`);
   const panelEl = document.querySelector(`.be-panel[data-be-panel="${tab}"]`);
   if (tabEl) tabEl.classList.add('active');
   if (panelEl) panelEl.classList.add('active');
+  const section = document.getElementById('build-section-title');
+  const title = panelEl?.querySelector<HTMLElement>('.be-panel-title');
+  if (section && shellQueryOpen('build-editor-search')) {
+    shellWriteSearchHeading(section);
+  } else if (section) {
+    const key = title?.getAttribute('data-i18n');
+    if (key) {
+      section.setAttribute('data-i18n', key);
+      section.textContent = tr(key);
+    } else {
+      section.removeAttribute('data-i18n');
+      section.textContent = (title?.textContent || '').trim();
+    }
+  }
   if (tab !== 'screenshots') {
     closeBeShotViewer();
     closeImageViewer('shots');
@@ -12994,6 +14403,7 @@ async function openModalBuild(build?: Build): Promise<void> {
     syncBuildVersionUI();
   }
 
+  document.getElementById('build-editor')?.classList.toggle('is-creating', !build);
   if (build) {
     editingBuildId = build.id;
     editingBuild = build;
@@ -13008,7 +14418,15 @@ async function openModalBuild(build?: Build): Promise<void> {
     if (sub) sub.textContent = t('be.manageSub');
     if (submitBtn) submitBtn.textContent = t('btn.save');
     if (nameInput) nameInput.value = build.name;
-    if (versionSelect) versionSelect.value = build.gameVersion;
+    if (versionSelect) {
+      // Старые сборки хранят latest_release: показываем конкретную свежую версию.
+      if (build.gameVersion === 'latest_release') {
+        const first = Array.from(versionSelect.options).find((o) => !o.hidden && o.value && o.value !== 'latest_snapshot');
+        if (first) versionSelect.value = first.value;
+      } else {
+        versionSelect.value = build.gameVersion;
+      }
+    }
     if (loaderSelect) loaderSelect.value = build.loader;
     if (loaderVerInput) {
       const lv = build.loaderVersion || '';
@@ -13057,7 +14475,10 @@ async function openModalBuild(build?: Build): Promise<void> {
     if (sub) sub.textContent = t('be.newSub');
     if (submitBtn) submitBtn.textContent = t('btn.create');
     if (nameInput) nameInput.value = '';
-    if (versionSelect) versionSelect.selectedIndex = 0;
+    if (versionSelect) {
+      const first = Array.from(versionSelect.options).find((o) => !o.hidden && o.value && o.value !== 'latest_snapshot');
+      if (first) versionSelect.value = first.value;
+    }
     if (loaderSelect) loaderSelect.selectedIndex = 0;
     if (loaderVerInput) loaderVerInput.value = '';
     syncBuildVersionUI();
@@ -13100,7 +14521,7 @@ async function openModalBuild(build?: Build): Promise<void> {
   void fillInstancePathField(build);
   populateLoaderVersions(
     (document.getElementById('modal-build-loader') as HTMLSelectElement)?.value || 'vanilla',
-    (document.getElementById('modal-build-version') as HTMLSelectElement)?.value || 'latest_release'
+    (document.getElementById('modal-build-version') as HTMLSelectElement)?.value || ''
   );
   updateBeLoaderTabsVisibility();
   void populateJavaOptions(true).then(() => {
@@ -13804,6 +15225,34 @@ async function loadNews(force = false): Promise<void> {
   if (presenceTab === 'news') {
     await loadSocialFeed(force);
   }
+  if (!force) scheduleNewsRevalidate();
+}
+
+let newsRevalidateTimer = 0;
+
+function scheduleNewsRevalidate(): void {
+  if (newsRevalidateTimer) return;
+  // Повторный GET забирает фон, которым Rust обновил дисковый снимок.
+  newsRevalidateTimer = window.setTimeout(() => {
+    newsRevalidateTimer = 0;
+    void revalidateNews();
+  }, 2000);
+}
+
+async function revalidateNews(): Promise<void> {
+  const lang = newsApiLang();
+  const result = await api?.fetchNewsList?.(lang, 50);
+  const next = Array.isArray(result?.posts) ? result.posts : null;
+  if (!next) return;
+  const sig = (rows: NewsPostSummary[]) => rows.map((post) => `${post.id}|${post.title}|${post.cover || ''}`).join('\n');
+  if (sig(newsPosts) === sig(next)) return;
+  newsPosts = next;
+  newsLoaded = true;
+  newsError = null;
+  newsFetchLang = lang;
+  newsFetchedAt = Date.now();
+  renderHomeNews();
+  if (presenceTab === 'news') renderNews();
 }
 
 function renderNews(): void {
@@ -13876,11 +15325,9 @@ function renderHomeNews(): void {
     return;
   }
   const coverUrl = resolveNewsAssetUrl(post.cover);
-  coverEl.classList.remove('is-ready');
-  coverEl.classList.toggle('uc-frame', Boolean(coverUrl));
-  coverEl.innerHTML = coverUrl
-    ? `<img src="${escapeHtml(coverUrl)}" alt="" loading="lazy">`
-    : '';
+  // Сначала показываем карточку, иначе картинка в display:none не стартует.
+  block.classList.remove('hidden');
+  paintHomeNewsCover(coverEl, coverUrl);
 
   titleEl.textContent = post.title;
 
@@ -13903,7 +15350,31 @@ function renderHomeNews(): void {
     }
   };
 
-  block.classList.remove('hidden');
+}
+
+// Обложка главной не ждёт наблюдатель ленты: тот включается только с разделом «Новости».
+function paintHomeNewsCover(coverEl: HTMLElement, coverUrl: string): void {
+  coverEl.classList.remove('is-ready');
+  coverEl.classList.toggle('uc-frame', Boolean(coverUrl));
+  if (!coverUrl) {
+    coverEl.replaceChildren();
+    return;
+  }
+  const img = document.createElement('img');
+  img.alt = '';
+  img.decoding = 'async';
+  img.setAttribute('fetchpriority', 'high');
+  const ready = (): void => {
+    coverEl.classList.add('is-ready');
+  };
+  img.addEventListener('load', ready, { once: true });
+  img.addEventListener('error', () => {
+    coverEl.classList.remove('uc-frame', 'is-ready');
+  }, { once: true });
+  img.src = coverUrl;
+  coverEl.replaceChildren(img);
+  // Уже в памяти или в дисковом кэше: complete становится true без второго круга.
+  if (img.complete && img.naturalWidth > 0) ready();
 }
 
 function bindNewsContentLinks(container: HTMLElement): void {
@@ -14674,7 +16145,7 @@ function parseShareImportRef(raw: string): string | null {
   if (SHARE_IMPORT_ID_RE.test(text)) return text;
 
   try {
-    if (/^uclient:\/\//i.test(text)) {
+    if (/^uclientx?:\/\//i.test(text)) {
       const u = new URL(text);
       if (u.hostname.toLowerCase() === 'import-instance') {
         const id = String(u.searchParams.get('id') || '').trim();
@@ -15500,6 +16971,12 @@ document.querySelectorAll('.be-tab').forEach(tab => {
     if (target) switchBeTab(target);
   });
 });
+document.getElementById('build-editor-search')?.addEventListener('input', (event) => {
+  const root = document.getElementById('build-editor');
+  if (!root) return;
+  filterShell(root, (event.target as HTMLInputElement).value, 'data-be-tab', 'data-be-panel');
+});
+switchBeTab('general');
 
 // Build modal
 document.getElementById('modal-build-close')?.addEventListener('click', () => closeModalBuildModal());
@@ -15813,7 +17290,7 @@ async function searchBeInstallCatalog(query: string, append: boolean): Promise<v
     if (token !== beInstallToken) return;
     if (result?.error) {
       if (!append) {
-        grid.innerHTML = `<div class="be-install-empty">${escapeHtml(t('mods.loadError'))}: ${escapeHtml(String(result.error))}</div>`;
+        grid.innerHTML = `<div class="be-install-empty">${escapeHtml(t('mods.loadError'))}: ${escapeHtml(catalogNetText(String(result.error)))}</div>`;
       }
       return;
     }
@@ -16060,14 +17537,14 @@ document.getElementById('modal-build-icon-input')?.addEventListener('change', fu
 document.getElementById('modal-build-loader')?.addEventListener('change', () => {
   const loaderSelect = document.getElementById('modal-build-loader') as HTMLSelectElement;
   const versionSelect = document.getElementById('modal-build-version') as HTMLSelectElement;
-  populateLoaderVersions(loaderSelect.value, versionSelect?.value || 'latest_release');
+  populateLoaderVersions(loaderSelect.value, versionSelect?.value || '');
   updateBeLoaderTabsVisibility();
 });
 document.getElementById('modal-build-version')?.addEventListener('change', () => {
   const loaderSelect = document.getElementById('modal-build-loader') as HTMLSelectElement;
   if (loaderSelect.value !== 'vanilla') {
     const versionSelect = document.getElementById('modal-build-version') as HTMLSelectElement;
-    populateLoaderVersions(loaderSelect.value, versionSelect?.value || 'latest_release');
+    populateLoaderVersions(loaderSelect.value, versionSelect?.value || '');
   }
   if (!editingBuildId) void autoApplyCompatibleJava();
 });
@@ -20355,8 +21832,7 @@ function initAiAssistant(): void {
       setAiModelMenuOpen(false);
     }
   });
-  window.addEventListener('resize', () => {
-    if (window.innerWidth > 1040) document.querySelector('.ai-shell')?.classList.remove('is-rail-open');
+  const repositionAiFloaters = (): void => {
     const menu = document.getElementById('ai-model-menu');
     const anchor = document.getElementById('ai-agent-ver');
     if (menu?.classList.contains('is-open') && anchor) placeAiFloating(menu, anchor, 'up');
@@ -20377,7 +21853,12 @@ function initAiAssistant(): void {
         placeAiFloating(pop, button, id === 'ai-chat-menu-pop' ? 'down' : 'up');
       }
     }
+  };
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 1040) document.querySelector('.ai-shell')?.classList.remove('is-rail-open');
+    repositionAiFloaters();
   });
+  document.addEventListener('uclient-ui-scale', repositionAiFloaters);
 
   document.getElementById('ai-rail-toggle')?.addEventListener('click', (e) => {
     e.stopPropagation();

@@ -8,6 +8,7 @@ import {
   chKey,
   conv,
   dmKey,
+  bumpConv,
   invalidate,
   loadDetail,
   loadFriends,
@@ -17,25 +18,45 @@ import {
   normMsg,
   rememberUser,
   roomById,
+  normalizePresence,
+  presenceQuiet,
   shouldPlayMessageSound,
   userOf,
 } from './store';
+import type { PresenceStatus } from './types';
 import { callHangup, handleCall, handleVc, noteServerPing, vcLeave } from './rtc';
 import { playGsSound } from './sounds';
 import { toast } from './overlays';
 import { ack, failLastPending, loadAsideList, openFriends, resolvePending } from './nav';
 import { setDmHidden } from './views/sidebar';
-import { appendToFeed, feedCtx, paintTyping, patchInFeed, removeFromFeed } from './views/chat';
+import { appendToFeed, feedCtx, paintTyping, patchInFeed } from './views/chat';
 import { refreshUserPopout } from './views/aside';
 import { sameId } from './util';
 import type { ConvKey, Message } from './types';
 
 // ===== Видимость и звуки =====
 
-let presence = 'online';
+let presence: PresenceStatus = (() => {
+  try {
+    return normalizePresence(localStorage.getItem('cv2.presence'));
+  } catch {
+    return 'online';
+  }
+})();
+S.me.presence = presence;
 
 export function setPresence(status: string): void {
-  presence = status;
+  presence = normalizePresence(status);
+  S.me.presence = presence;
+  try {
+    localStorage.setItem('cv2.presence', presence);
+  } catch {
+    /* статус останется в памяти до перезапуска */
+  }
+  // Свой статус в открытом списке участников правится на месте, без пересборки панели.
+  if (S.me.id) window.dispatchEvent(new CustomEvent('cv2-presence', { detail: { uid: S.me.id } }));
+  if (S.view.kind === 'server' || S.view.kind === 'group') invalidate('sidebar', 'rail');
+  else invalidate('sidebar', 'aside', 'rail');
 }
 
 /** Беседа реально перед глазами: вкладка «Чаты» открыта и окно в фокусе. */
@@ -51,11 +72,12 @@ export function chatsTabActive(): boolean {
 }
 
 function sound(): void {
-  if (presence === 'dnd' || presence === 'invisible') return;
+  if (presenceQuiet(presence)) return;
   playGsSound('message');
 }
 
 function chatNotice(stage: string, detail: string): void {
+  if (presenceQuiet(presence)) return;
   const text = detail.replace(/\s+/g, ' ').trim().slice(0, 180);
   window.dispatchEvent(new CustomEvent('uclient-task', {
     detail: {
@@ -106,19 +128,32 @@ function lastOf(m: Message) {
 
 function deliver(key: ConvKey, m: Message): 'active' | 'background' {
   const c = conv(key);
-  const mine = sameId(m.sender_id, S.me.id);
   if (m.sender_id) setTyping(key, m.sender_id, false);
-  if (c.loaded) {
-    if (c.list.some((x) => sameId(x.id, m.id))) return activeKey() === key ? 'active' : 'background';
-    const resolved = mine && resolvePending(key, m);
-    const ctx = feedCtx();
-    if (resolved) {
-      if (ctx?.key === key) invalidate('feed');
-    } else {
-      c.list.push(m);
-      if (ctx?.key === key) appendToFeed(ctx, m);
+  const existed = c.list.some((x) => sameId(x.id, m.id));
+  // Эхо снимает временную строку и до загрузки истории, иначе таймер ставит «не отправлено».
+  const oldId = resolvePending(key, m);
+  const ctx = feedCtx();
+  if (existed) {
+    if (oldId != null) {
+      bumpConv(key);
+      if (ctx?.key === key) document.querySelector(`#cv2-feed .cv2-msg[data-mid="${CSS.escape(String(oldId))}"]`)?.remove();
     }
+    return activeKey() === key ? 'active' : 'background';
   }
+  if (oldId != null) {
+    bumpConv(key);
+    if (ctx?.key === key) patchInFeed(ctx, m.id, oldId);
+    return activeKey() === key ? 'active' : 'background';
+  }
+  if (!c.loaded) {
+    // История ещё едет: сообщение уже есть на сервере, иначе лента его теряет.
+    c.list.push(m);
+    bumpConv(key);
+    return activeKey() === key ? 'active' : 'background';
+  }
+  c.list.push(m);
+  bumpConv(key);
+  if (ctx?.key === key) appendToFeed(ctx, m);
   return activeKey() === key ? 'active' : 'background';
 }
 
@@ -200,6 +235,7 @@ function withMsg(raw: Record<string, any>, dm: boolean, fn: (m: Message, key: Co
   const m = conv(key).list.find((x) => sameId(x.id, id));
   if (!m) return;
   fn(m, key);
+  bumpConv(key);
   const ctx = feedCtx();
   if (ctx?.key === key) patchInFeed(ctx, m.id);
 }
@@ -216,13 +252,21 @@ function onDeleted(raw: Record<string, any>, dm: boolean): void {
   if (!key) return;
   const c = conv(key);
   const id = raw.message_id ?? raw.id;
-  if (!c.list.some((m) => sameId(m.id, id))) return;
-  c.list = c.list.filter((m) => !sameId(m.id, id));
+  const msg = c.list.find((m) => sameId(m.id, id));
+  if (!msg) return;
+  // Удаление очищает текст на сервере. Строка остаётся, иначе после перезагрузки это пустая шапка.
+  msg.deleted = true;
+  msg.text = '';
+  msg.attachment_url = null;
+  msg.attachment_preview = null;
+  msg.attachment_name = null;
+  msg.reactions = [];
+  bumpConv(key);
   const ctx = feedCtx();
-  if (ctx?.key === key) removeFromFeed(ctx, id);
+  if (ctx?.key === key) patchInFeed(ctx, msg.id);
   if (S.ui.replyTo && sameId(S.ui.replyTo.msg.id, id)) {
     S.ui.replyTo = null;
-    invalidate('main');
+    invalidate('composer');
   }
 }
 
@@ -250,11 +294,13 @@ async function onFriends(raw: Record<string, any>): Promise<void> {
   refreshUserPopout();
   const name = raw.user?.username || 'Пользователь';
   if (ev === 'request' && !raw.self) {
-    sound();
-    toast(`${name} хочет добавить вас в друзья`);
-    chatNotice(name, 'Хочет добавить вас в друзья');
+    if (!presenceQuiet(presence)) {
+      sound();
+      toast(`${name} хочет добавить вас в друзья`);
+      chatNotice(name, 'Хочет добавить вас в друзья');
+    }
   } else if (ev === 'accepted' && !raw.self) {
-    toast(`${name} принял(а) вашу заявку в друзья`, 'success');
+    if (!presenceQuiet(presence)) toast(`${name} принял(а) вашу заявку в друзья`, 'success');
   }
 }
 
@@ -263,11 +309,13 @@ async function onInvites(raw: Record<string, any>): Promise<void> {
   await loadInbox();
   invalidate('sidebar', 'main', 'badge', 'rail');
   if (S.inbox.length > before && raw.event !== 'removed') {
-    sound();
-    const inv = S.inbox[0];
-    const inviteText = inv ? `${inv.inviter?.username || 'Друг'} приглашает вас на «${inv.room.name}»` : 'Новое приглашение на сервер';
-    toast(inviteText);
-    chatNotice('Приглашение', inviteText);
+    if (!presenceQuiet(presence)) {
+      sound();
+      const inv = S.inbox[0];
+      const inviteText = inv ? `${inv.inviter?.username || 'Друг'} приглашает вас на «${inv.room.name}»` : 'Новое приглашение на сервер';
+      toast(inviteText);
+      chatNotice('Приглашение', inviteText);
+    }
   }
 }
 
@@ -282,10 +330,12 @@ async function onGroup(raw: Record<string, any>): Promise<void> {
   } else if (roomId) {
     await Promise.all([loadDetail(roomId), loadMembers(roomId)]);
     if (!knew && !sameId(roomById(roomId)?.creator_id, S.me.id) && !(v.kind === 'group' && v.roomId === roomId)) {
-      sound();
-      const groupText = `Вас добавили в группу «${roomById(roomId)?.name || ''}»`;
-      toast(groupText);
-      chatNotice('Группа', groupText);
+      if (!presenceQuiet(presence)) {
+        sound();
+        const groupText = `Вас добавили в группу «${roomById(roomId)?.name || ''}»`;
+        toast(groupText);
+        chatNotice('Группа', groupText);
+      }
     }
   }
   invalidate('rail', 'sidebar', 'main', 'aside', 'badge');
@@ -360,8 +410,12 @@ export async function onWs(raw: Record<string, any>): Promise<void> {
       if (code === 'calls_blocked' || detail === 'Звонки заблокированы' || detail === 'Нет доступа к чатам' || detail === 'Сервер заблокирован') {
         void vcLeave(false);
         void callHangup();
+        toast(detail, 'error');
+        return;
       }
-      failLastPending();
+      // Чужое событие (история, голос) не помечает уже принятую отправку. Отказ сервера — да.
+      const sendError = /slowmode|muted|forbidden|empty|not_member|no_access|rate|message/i.test(code);
+      if (sendError) failLastPending();
       toast(detail, 'error', code === 'slowmode' ? 2500 : 4000);
       return;
     }
