@@ -1,9 +1,10 @@
-// Стикеры чата. Видимые анимации играют; вне экрана плеер снимается, чтобы не грузить интерфейс.
+// Стикеры чата. Видимые анимации играют; вне экрана плеер ставится на паузу и остаётся в ленте.
 import lottie from 'lottie-web/build/player/lottie_light_canvas';
 import { S, activeKey } from './store';
 import { sendText } from './nav';
 import { assetUrl, esc } from './util';
 import { clampToViewport, closeEmojiPicker, closeMenu, layer, openEmojiPicker, openModal, setStickerCloser, setStickerOpener, toast } from './overlays';
+import { uiZoom } from '../ui-zoom';
 
 type StickerKind = 'lottie' | 'image' | 'video';
 type Sticker = { id: number; pack: string; emoji: string; url: string; kind: StickerKind };
@@ -36,8 +37,9 @@ const io = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     const host = entry.target as HTMLElement;
     if (!entry.isIntersecting) {
-      host.dataset.want = 'off';
-      release(host);
+      // Вне экрана только пауза: стикер остаётся на месте и не пропадает при обычном скролле.
+      host.dataset.want = 'pause';
+      pause(host);
       continue;
     }
     host.dataset.want = 'play';
@@ -80,6 +82,16 @@ function release(host: HTMLElement): void {
     video.load();
     video.remove();
   }
+}
+
+/** Пауза без снятия кадра: при возврате в экран стикер сразу виден. */
+function pause(host: HTMLElement): void {
+  const i = pending.indexOf(host);
+  if (i >= 0) pending.splice(i, 1);
+  const anim = (host as HTMLElement & { _anim?: Anim })._anim;
+  if (anim) anim.pause();
+  const video = host.querySelector('video');
+  if (video) video.pause();
 }
 
 function paintImage(host: HTMLElement, url: string): void {
@@ -150,6 +162,10 @@ function apply(host: HTMLElement): void {
   const want = host.dataset.want || 'off';
   if (want === 'off' || !url) {
     release(host);
+    return;
+  }
+  if (want === 'pause') {
+    pause(host);
     return;
   }
   if (kind === 'image') {
@@ -509,7 +525,7 @@ export async function openStickerPicker(anchor: HTMLElement): Promise<void> {
     <div class="cv2-pop__bar" data-stk-bar hidden></div>`;
   layer().appendChild(el);
   const r = anchor.getBoundingClientRect();
-  clampToViewport(el, r.right - el.offsetWidth, r.top - el.offsetHeight - 10);
+  clampToViewport(el, r.right - el.offsetWidth * uiZoom(), r.top - el.offsetHeight * uiZoom() - 10);
   panel = el;
   requestAnimationFrame(() => el.classList.add('is-on'));
   const onDown = (e: MouseEvent) => {

@@ -12,6 +12,7 @@ import type {
   ChannelOverwrite,
   Message,
   Mutual,
+  PresenceStatus,
   Profile,
   Reaction,
   Room,
@@ -62,6 +63,8 @@ export type Conv = {
   loaded: boolean;
   /** id первого непрочитанного на момент открытия — для разделителя «Новые» */
   unreadFrom: number | null;
+  /** Растёт при правке списка. Отсоединённая лента сравнивает его и не рисуется заново, если совпал. */
+  rev: number;
 };
 
 const LS_RAIL_ORDER = 'cv2.railOrder';
@@ -119,13 +122,13 @@ export function lsSet(key: string, v: unknown): void {
 
 export const S = {
   api: {} as ChatsApi,
-  me: { id: null as number | null, username: '', avatar: '', color: '#303030', admin: false, key: '' },
+  me: { id: null as number | null, username: '', avatar: '', color: '#303030', admin: false, key: '', presence: 'online' as PresenceStatus },
   /** Стабильный id сайта (UUID) для числового id UI. Сравнение оффера голоса только по нему. */
   userKeys: new Map<number, string>(),
   wsStatus: 'offline',
   booted: false,
   loadError: '',
-  view: { kind: 'friends', tab: 'online' } as View,
+  view: { kind: 'friends', tab: 'all' } as View,
   rooms: [] as Room[],
   dms: [] as Dm[],
   friends: { friends: [], incoming: [], outgoing: [], blocked: [] } as FriendsData,
@@ -144,6 +147,8 @@ export const S = {
   chUnread: new Map<number, { u: number; m: number }>(),
   /** Где сейчас голос пользователей (из vc_joined/vc_left и detail): channelId → userIds */
   voiceMembers: new Map<number, number[]>(),
+  /** Старт текущего созвона канала с сервера. Пустой канал этой записи не имеет. */
+  voiceStarted: new Map<number, number>(),
   /** Комната каждого голосового канала (для vc_* событий без room_id) */
   voiceRoom: new Map<number, number>(),
   /** Файлы в процессе загрузки — показываются в конце ленты своей беседы */
@@ -158,6 +163,8 @@ export const S = {
     lastChannel: lsGet<Record<string, number>>(LS_LAST_CH, {}),
     /** Правая панель вместо профиля/участников: результаты поиска или закрепы */
     asidePanel: null as null | { kind: 'search' | 'pins'; query: string; results: Message[]; loading: boolean },
+    /** Чат голосового канала по умолчанию скрыт и открывается кнопкой в шапке. */
+    voiceChatOpen: false,
     replyTo: null as null | { key: ConvKey; msg: Message },
     editing: null as null | { key: ConvKey; id: number | string },
     drafts: new Map<ConvKey, string>(),
@@ -343,6 +350,9 @@ export function unwrap<T = any>(res: IpcResult<T> | T | null | undefined, fallba
 export function errText(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e || 'Ошибка');
   if (raw === 'channel_locked') return 'Системный канал нельзя удалить';
+  if (raw === 'title_required') return 'Укажите название группы';
+  if (raw === 'forbidden') return 'Недостаточно прав';
+  if (raw === 'group_full') return 'В группе уже 10 участников';
   return raw;
 }
 
@@ -359,21 +369,66 @@ export function rememberUser(u: Partial<UserLite> & { id?: number | null; user_i
     avatar_url: u.avatar_url || prev?.avatar_url || null,
     avatar_color: u.avatar_color ?? prev?.avatar_color ?? null,
     bot: Boolean(u.bot || prev?.bot),
+    presenceStatus: u.presenceStatus ?? prev?.presenceStatus ?? null,
+    // Короткий снимок участника без verified не должен снимать явно выданную галочку
+    verified: u.verified ?? prev?.verified,
+    staff: u.staff ?? prev?.staff,
   });
 }
 
 export function userOf(id: number | null | undefined): UserLite {
   const n = Number(id);
   if (S.me.id != null && n === S.me.id) {
-    return { id: n, username: S.me.username || 'Вы', avatar_url: S.me.avatar, avatar_color: S.me.color };
+    const stored = S.users.get(n);
+    return {
+      id: n,
+      username: S.me.username || 'Вы',
+      avatar_url: S.me.avatar,
+      avatar_color: S.me.color,
+      presenceStatus: S.me.presence,
+      staff: Boolean(S.me.admin || stored?.staff),
+      verified: Boolean(stored?.verified),
+      bot: stored?.bot,
+    };
   }
   return S.users.get(n) || { id: n, username: `Пользователь ${n || ''}`.trim(), avatar_url: null, avatar_color: null };
+}
+
+export function normalizePresence(raw?: string | null): PresenceStatus {
+  const s = String(raw || 'online').trim().toLowerCase();
+  if (s === 'busy' || s === 'dnd' || s === 'offline' || s === 'online') return s;
+  if (s === 'invisible') return 'offline';
+  if (s === 'idle' || s === 'sleep') return 'busy';
+  return 'online';
 }
 
 export function isOnline(id: number): boolean {
   const n = Number(id);
   if (S.users.get(n)?.bot) return true;
   return S.online.has(n);
+}
+
+/** Эффективный статус для точки и подписи: Невидимый выглядит как оффлайн. */
+export function presenceOf(id: number): PresenceStatus {
+  const n = Number(id);
+  if (S.users.get(n)?.bot) return 'online';
+  if (S.me.id != null && n === S.me.id) return S.me.presence;
+  const stored = S.users.get(n)?.presenceStatus;
+  if (stored === 'offline' || !S.online.has(n)) return 'offline';
+  if (stored === 'busy' || stored === 'dnd') return stored;
+  return 'online';
+}
+
+export function presenceLabel(status: PresenceStatus, mine = false): string {
+  if (status === 'busy') return 'Спит';
+  if (status === 'dnd') return 'Не беспокоить';
+  if (status === 'offline') return mine ? 'Невидимый' : 'Не в сети';
+  return 'В сети';
+}
+
+/** Спит, Не беспокоить и Невидимый глушат входящие уведомления. */
+export function presenceQuiet(status: PresenceStatus = S.me.presence): boolean {
+  return status === 'busy' || status === 'dnd' || status === 'offline';
 }
 
 export function isFriend(id: number): boolean {
@@ -396,10 +451,18 @@ export const chKey = (channelId: number): ConvKey => `ch:${channelId}`;
 export function conv(key: ConvKey): Conv {
   let c = S.convs.get(key);
   if (!c) {
-    c = { list: [], hasMore: true, loading: false, loaded: false, unreadFrom: null };
+    c = { list: [], hasMore: true, loading: false, loaded: false, unreadFrom: null, rev: 0 };
     S.convs.set(key, c);
   }
   return c;
+}
+
+/** Список сообщений изменился. Видимая лента получает тот же rev, спрятанная — нет, и при возврате пересоберётся из памяти. */
+export function bumpConv(key: ConvKey): void {
+  const c = conv(key);
+  c.rev += 1;
+  const feed = document.getElementById('cv2-feed');
+  if (feed && feed.dataset.key === key) feed.dataset.rev = String(c.rev);
 }
 
 export function groupChannelId(roomId: number): number | null {
@@ -420,6 +483,7 @@ export function activeKey(): ConvKey | null {
     const ch = groupChannelId(v.roomId);
     return ch ? chKey(ch) : null;
   }
+  if (v.kind === 'server' && v.voiceId) return S.ui.voiceChatOpen ? chKey(v.voiceId) : null;
   if (v.kind === 'server' && v.channelId) return chKey(v.channelId);
   return null;
 }
@@ -463,7 +527,10 @@ export function findChannel(channelId: number): { room: number; ch: TextChannel 
 export function isRoomOwner(roomId: number): boolean {
   const d = S.details.get(roomId);
   const r = roomById(roomId);
-  return S.me.id != null && (sameId(d?.creator_id, S.me.id) || sameId(r?.creator_id, S.me.id));
+  if (S.me.id == null) return false;
+  if (sameId(d?.creator_id, S.me.id) || sameId(r?.creator_id, S.me.id)) return true;
+  const me = S.members.get(roomId)?.find((m) => sameId(m.user_id, S.me.id));
+  return me?.site_role === 'owner';
 }
 
 /** Права администратора сервера (владелец или роль с administrator/manage_*). */
@@ -551,7 +618,8 @@ export function normMsg(m: Record<string, any>): Message {
     receiver_id: m.receiver_id != null ? Number(m.receiver_id) : null,
     room_id: m.room_id != null ? Number(m.room_id) : null,
     channel_id: m.channel_id != null ? Number(m.channel_id) : null,
-    text: String(m.text ?? ''),
+    text: m.deleted ? '' : String(m.text ?? ''),
+    deleted: Boolean(m.deleted),
     created_at: String(m.created_at ?? new Date().toISOString()),
     edited_at: m.edited_at ?? null,
     attachment_url: m.attachment_url ?? m.file_url ?? null,
@@ -669,7 +737,14 @@ export async function loadDetail(roomId: number): Promise<RoomDetail | null> {
     for (const c of allTextChannels(d)) S.chUnread.set(c.id, { u: Number(c.unread_count) || 0, m: Number(c.mention_count) || 0 });
     for (const v of allVoiceChannels(d)) {
       S.voiceRoom.set(v.id, roomId);
-      if (Array.isArray(v.member_ids)) S.voiceMembers.set(v.id, v.member_ids.map(Number));
+      // Сервер отдаёт живой состав. Старый ответ без members не должен стирать людей из join/SSE.
+      if (Array.isArray(v.members) || (Array.isArray(v.member_ids) && v.member_ids.length)) {
+        const ids = (v.members || v.member_ids || []).map((row) => Number(typeof row === 'object' ? row.user_id ?? row.id : row)).filter((id) => id > 0);
+        S.voiceMembers.set(v.id, ids);
+        const started = Number(v.started_at) || 0;
+        if (ids.length && started > 0) S.voiceStarted.set(v.id, started);
+        else S.voiceStarted.delete(v.id);
+      }
     }
     return d;
   } catch (e) {
@@ -714,20 +789,33 @@ export async function loadHistory(key: ConvKey, older = false): Promise<number> 
       raw = unwrap<{ messages: unknown[] }>(res).messages || [];
     } else {
       const found = findChannel(id);
-      const roomId = found?.room ?? (S.view.kind !== 'friends' && S.view.kind !== 'invites' && 'roomId' in S.view ? S.view.roomId : 0);
+      const voiceRoom = found
+        ? 0
+        : [...S.details.entries()].find(([, d]) => allVoiceChannels(d).some((c) => c.id === id))?.[0] || 0;
+      const roomId = found?.room || voiceRoom || (S.view.kind !== 'friends' && S.view.kind !== 'invites' && 'roomId' in S.view ? S.view.roomId : 0);
       const res = await S.api.cloudChannelHistory?.(roomId, id, PAGE, firstId as number | undefined);
       raw = unwrap<{ messages: unknown[] }>(res).messages || [];
     }
     const msgs = (raw as Record<string, any>[]).map(normMsg);
+    const knownIncoming = new Set(msgs.map((m) => String(m.id)));
+    const echoed = new Set(msgs.map((m) => `${m.sender_id}\n${String(m.text || '').trim()}\n${m.attachment_name || ''}`));
+    // Временную строку не держим, если страница истории уже содержит это сообщение.
+    const pending = c.list.filter((m) => {
+      if (!m.pending && !m.local) return false;
+      const keyOf = `${m.sender_id}\n${String(m.text || '').trim()}\n${m.attachment_name || ''}`;
+      return !echoed.has(keyOf);
+    });
+    const extra = c.list.filter((m) => !m.pending && !m.local && !knownIncoming.has(String(m.id)));
+    const byTime = (a: Message, b: Message) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0);
     if (older) {
       const known = new Set(c.list.map((m) => String(m.id)));
-      c.list = [...msgs.filter((m) => !known.has(String(m.id))), ...c.list];
+      c.list = [...msgs.filter((m) => !known.has(String(m.id))), ...c.list].sort(byTime);
     } else {
-      const pending = c.list.filter((m) => m.pending);
-      c.list = [...msgs, ...pending];
+      c.list = [...msgs, ...extra, ...pending].sort(byTime);
     }
     c.hasMore = msgs.length >= PAGE;
     c.loaded = true;
+    c.rev += 1;
     return msgs.length;
   } catch (e) {
     console.warn('[chatsV2] history', key, errText(e));

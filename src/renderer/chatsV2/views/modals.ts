@@ -1,5 +1,6 @@
 // Модальные окна чатов v2: серверы, группы, приглашения, настройки сервера, каналы, пересылка, звук, быстрый переход.
 import { IC, channelMark } from '../icons';
+import { fixedPx, uiZoom } from '../../ui-zoom';
 import {
   S,
   allTextChannels,
@@ -20,8 +21,24 @@ import {
 import { DEV, listDevices, setInputDevice, setOutputDevice } from '../rtc';
 import { MODAL_CLOSE_SVG, confirmDialog, openModal, toast } from '../overlays';
 import { openBannerCrop, type BannerCrop } from '../bannerCrop';
-import { assetUrl, avatarHtml, copyText, debounce, esc, fmtDate, plural, sameId, syncRange } from '../util';
+import { bindColorFields, colorFieldHtml, readColor } from '../colorPop';
+import { assetUrl, avatarHtml, copyText, cssUrl, debounce, esc, fmtDate, plural, sameId, syncRange } from '../util';
 import { groupIcon } from './sidebar';
+import {
+  applyTagIconMask,
+  badgeUrl,
+  boostCollectEnabled,
+  ensureServerSocial,
+  roomSiteId,
+  setMyGuildTag,
+  setServerTag,
+  setServerVisibility,
+  socialServer,
+  socialUser,
+  tagCssColor,
+  tagIconHtml,
+  tagIcons,
+} from '../social';
 import {
   BITRATE_OPTIONS,
   SLOWMODE_OPTIONS,
@@ -50,6 +67,126 @@ let H: ModalHooks = {
 
 export function setModalHooks(h: ModalHooks): void {
   H = h;
+}
+
+/** Перестановка ролей указателем: HTML5-drag на кнопке в этом окне не стартует. */
+function bindRoleReorder(
+  bodyEl: HTMLElement,
+  roles: Role[],
+  roomId: number,
+  isBusy: () => boolean,
+  setBusy: (busy: boolean) => void,
+  repaint: () => Promise<void> | void,
+): void {
+  const list = bodyEl.querySelector<HTMLElement>('.cv2-roles__list');
+  if (!list) return;
+  let fromId = 0;
+  let startY = 0;
+  let moved = false;
+  let over: HTMLElement | null = null;
+
+  const clearMarks = () => {
+    list.querySelectorAll('.is-drag, .is-drop-before, .is-drop-after').forEach((node) => {
+      node.classList.remove('is-drag', 'is-drop-before', 'is-drop-after');
+    });
+  };
+
+  const targetAt = (y: number): { el: HTMLElement; after: boolean } | null => {
+    const items = [...list.querySelectorAll<HTMLElement>('[data-role]')];
+    for (const el of items) {
+      const rect = el.getBoundingClientRect();
+      if (y < rect.top || y > rect.bottom) continue;
+      return { el, after: y > rect.top + rect.height / 2 };
+    }
+    return null;
+  };
+
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+  };
+
+  const onMove = (ev: PointerEvent) => {
+    if (!fromId) return;
+    if (!moved && Math.abs(ev.clientY - startY) < 4) return;
+    moved = true;
+    const source = list.querySelector<HTMLElement>(`[data-role="${fromId}"]`);
+    source?.classList.add('is-drag');
+    if (source) source.dataset.dragged = '1';
+    const hit = targetAt(ev.clientY);
+    clearMarks();
+    source?.classList.add('is-drag');
+    over = hit?.el || null;
+    if (hit && Number(hit.el.dataset.role) !== fromId) hit.el.classList.add(hit.after ? 'is-drop-after' : 'is-drop-before');
+  };
+
+  const onUp = (ev: PointerEvent) => {
+    finish();
+    const sourceId = fromId;
+    const didMove = moved;
+    const hit = didMove ? targetAt(ev.clientY) : null;
+    fromId = 0;
+    moved = false;
+    clearMarks();
+    if (!didMove || !sourceId || !hit || isBusy()) return;
+    const toId = Number(hit.el.dataset.role);
+    if (!toId || toId === sourceId) return;
+    const ordered = roles.slice().sort((a, b) => (b.position || 0) - (a.position || 0));
+    const fromI = ordered.findIndex((r) => r.id === sourceId);
+    let toI = ordered.findIndex((r) => r.id === toId);
+    if (fromI < 0 || toI < 0) return;
+    const [item] = ordered.splice(fromI, 1);
+    if (!item) return;
+    if (fromI < toI) toI -= 1;
+    if (hit.after) toI += 1;
+    ordered.splice(Math.max(0, Math.min(ordered.length, toI)), 0, item);
+    setBusy(true);
+    void (async () => {
+      try {
+        await Promise.all(
+          ordered.map((r, i) => {
+            const position = ordered.length - i;
+            if ((r.position || 0) === position) return Promise.resolve();
+            return S.api.cloudUpdateRole?.(roomId, r.id, {
+              name: r.name,
+              color: r.color,
+              permissions: r.permissions || {},
+              position,
+            });
+          }),
+        );
+        // Список участников читает position из деталей сервера, поэтому обновляем их сразу.
+        const detail = S.details.get(roomId);
+        if (detail?.roles) {
+          for (const r of detail.roles) {
+            const next = ordered.findIndex((itemRole) => itemRole.id === r.id);
+            if (next >= 0) r.position = ordered.length - next;
+          }
+        }
+        await loadDetail(roomId);
+        invalidate('aside', 'sidebar');
+        await repaint();
+      } catch (err) {
+        toast(errText(err), 'error');
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  list.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || isBusy()) return;
+    const item = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-role]');
+    if (!item || !list.contains(item)) return;
+    fromId = Number(item.dataset.role) || 0;
+    startY = ev.clientY;
+    moved = false;
+    over = null;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
 }
 
 const SELECT_CHEVRON = `<svg class="stngs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 4L6 8L10 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -120,14 +257,16 @@ function bindLauncherSelects(root: HTMLElement): void {
       }
       closeLauncherSelect();
       const rect = btn.getBoundingClientRect();
-      const width = rect.width;
-      let left = rect.left;
-      if (left + width > window.innerWidth - 8) left = window.innerWidth - width - 8;
+      const z = uiZoom();
+      const width = rect.width / z;
+      let left = rect.left / z;
+      const viewW = window.innerWidth / z;
+      if (left + width > viewW - 8) left = viewW - width - 8;
       document.body.appendChild(menu);
       menu.classList.add('is-portal');
       menu.style.position = 'fixed';
       menu.style.left = `${Math.max(8, left)}px`;
-      menu.style.top = `${rect.bottom + 6}px`;
+      menu.style.top = `${fixedPx(rect.bottom + 6)}px`;
       menu.style.width = `${width}px`;
       menu.style.minWidth = `${width}px`;
       menu.style.zIndex = '20000';
@@ -294,6 +433,56 @@ export function joinServerModal(prefill = ''): void {
   });
 }
 
+/** Владелец выбирает участника, которому передаёт группу. */
+export function transferGroupModal(roomId: number): void {
+  if (!isRoomOwner(roomId)) return;
+  const members = (S.members.get(roomId) || roomById(roomId)?.members || []).filter((m) => !sameId(m.user_id, S.me.id));
+  const body = members.length
+    ? `<div class="cv2-picklist" data-list>${members
+        .map((m) => {
+          const u = userOf(m.user_id);
+          return `<label class="cv2-pick" data-name="${esc(u.username.toLowerCase())}">
+            ${avatarHtml(u.username, u.avatar_url, u.avatar_color, { size: 32 })}
+            <span class="cv2-pick__name">${esc(u.username)}</span>
+            <input type="radio" name="transfer" value="${m.user_id}">
+          </label>`;
+        })
+        .join('')}</div>`
+    : `<div class="cv2-empty is-modal"><div class="cv2-empty__text">В группе больше никого нет.</div></div>`;
+  openModal({
+    width: 440,
+    cls: 'is-picker',
+    title: 'Передать группу',
+    sub: 'Новый владелец сможет менять название, аватар и состав. Вы останетесь участником.',
+    body,
+    actions: members.length
+      ? [
+          {
+            label: 'Передать',
+            kind: 'primary',
+            onClick: async (box) => {
+              const picked = box.querySelector<HTMLInputElement>('input[name=transfer]:checked');
+              const uid = Number(picked?.value || 0);
+              if (!uid) {
+                toast('Выберите участника', 'error');
+                return false;
+              }
+              try {
+                unwrap(await S.api.cloudGroupTransfer?.(roomId, uid));
+                await Promise.all([loadLists(), loadMembers(roomId), loadDetail(roomId)]);
+                invalidate('sidebar', 'main', 'aside', 'rail');
+                toast('Группа передана', 'success');
+              } catch (e) {
+                toast(errText(e), 'error');
+                return false;
+              }
+            },
+          },
+        ]
+      : [{ label: 'Закрыть', kind: 'ghost' }],
+  });
+}
+
 // ===== Группы: создание и добавление участников =====
 
 const GROUP_MAX = 10;
@@ -384,25 +573,26 @@ export function inviteModal(roomId: number): void {
   openModal({
     width: 460,
     cls: 'is-invite',
-    title: `Пригласить друзей на сервер «${room?.name || ''}»`,
-    body: `${
+    title: `Пригласить друзей в ${room?.name || 'сервер'}`,
+    sub: `Получатели попадут на сервер ${room?.name || ''}.`,
+    body: `<label class="cv2-search is-modal">${IC.search(16)}<input type="search" data-q placeholder="Найти друзей"></label>
+    ${
       friends.length
-        ? `<label class="cv2-search is-modal">${IC.search(16)}<input type="search" data-q placeholder="Поиск друзей"></label>
-           <div class="cv2-picklist">${friends
-             .map((f) => {
-               const u = userOf(f.id);
-               return `<div class="cv2-pick is-row" data-name="${esc(u.username.toLowerCase())}">
-                 ${avatarHtml(u.username, u.avatar_url, u.avatar_color, { size: 32, status: isOnline(f.id) ? 'online' : 'offline', ring: 'var(--bg-base)' })}
-                 <span class="cv2-pick__name">${esc(u.username)}</span>
-                 <button type="button" class="stngs-btn primary sm" data-invite="${f.id}">Пригласить</button>
+        ? `<div class="cv2-picklist">${friends
+            .map((f) => {
+              const u = userOf(f.id);
+              return `<div class="cv2-pick is-row" data-name="${esc(u.username.toLowerCase())}">
+                 ${avatarHtml(u.username, u.avatar_url, u.avatar_color, { size: 32, status: isOnline(f.id) ? 'online' : 'offline', ring: '#313338' })}
+                 <span class="cv2-pick__who"><span class="cv2-pick__name">${esc(u.username)}</span><span class="cv2-pick__sub">${isOnline(f.id) ? 'В сети' : 'Не в сети'}</span></span>
+                 <button type="button" class="cv2-btn is-invite" data-invite="${f.id}">Пригласить</button>
                </div>`;
-             })
-             .join('')}</div>`
-        : '<div class="cv2-empty is-modal"><div class="cv2-empty__text">Все друзья уже на этом сервере. Поделитесь ссылкой ниже.</div></div>'
+            })
+            .join('')}</div>`
+        : '<div class="cv2-empty is-modal"><div class="cv2-empty__text">Все друзья уже на этом сервере. Отправьте ссылку ниже.</div></div>'
     }
-    <div class="cv2-field is-link"><span class="cv2-field__label">Или отправьте код приглашения</span>
-      <div class="cv2-copybox"><input class="cv2-input" data-link readonly placeholder="Создаём приглашение…"><button type="button" class="stngs-btn primary sm" data-copy disabled>Копировать</button></div>
-      <span class="cv2-field__hint">Срок действия — 7 дней.</span>
+    <div class="cv2-field is-link"><span class="cv2-field__label">Или отправьте другу ссылку-приглашение на сервер</span>
+      <div class="cv2-copybox"><input class="cv2-input" data-link readonly placeholder="Создаём приглашение…"><button type="button" class="cv2-btn is-primary" data-copy disabled>Копировать</button></div>
+      <span class="cv2-field__hint">Срок действия ссылки — 7 дней.</span>
     </div>`,
     onMount: (box) => {
       box.querySelectorAll<HTMLButtonElement>('[data-invite]').forEach((b) =>
@@ -411,7 +601,7 @@ export function inviteModal(roomId: number): void {
           try {
             unwrap(await S.api.cloudInviteUserToRoom?.(roomId, Number(b.dataset.invite)));
             b.textContent = 'Отправлено';
-            b.className = 'stngs-btn ghost sm';
+            b.className = 'cv2-btn is-invite';
           } catch (e) {
             b.disabled = false;
             toast(errText(e), 'error');
@@ -687,6 +877,7 @@ function channelSettingsModal(o: Exclude<ChannelEdit, { kind: 'category' }>): vo
               }
             </div>
             <div class="cv2-roles__edit">
+              <div class="cv2-roles__form">
               ${groups
                 .map(
                   ([title, list]) => `<div class="cv2-perms"><div class="cv2-perms__title">${title}</div>${list
@@ -703,6 +894,7 @@ function channelSettingsModal(o: Exclude<ChannelEdit, { kind: 'category' }>): vo
                     .join('')}</div>`,
                 )
                 .join('')}
+              </div>
               <div class="cv2-roles__foot">
                 ${current && current.target_id !== 0 ? '<button type="button" class="stngs-btn danger sm" data-ow-del>Убрать</button>' : '<span></span>'}
                 <button type="button" class="stngs-btn primary" data-ow-save>Сохранить права</button>
@@ -1030,7 +1222,7 @@ const PERMS: Array<[string, Array<[string, string, string]>]> = [
   ],
 ];
 
-type SettingsTab = 'overview' | 'safety' | 'roles' | 'members' | 'invites' | 'audit' | 'bans' | 'mutes' | 'danger';
+type SettingsTab = 'overview' | 'safety' | 'public' | 'boosts' | 'tag' | 'roles' | 'members' | 'invites' | 'audit' | 'bans' | 'mutes' | 'danger';
 
 export function serverSettingsModal(roomId: number, start: SettingsTab = 'overview'): void {
   const room = roomById(roomId);
@@ -1041,6 +1233,14 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
       items: [
         ['overview', 'Обзор', canManage(roomId)],
         ['safety', 'Безопасность', canManage(roomId)],
+      ],
+    },
+    {
+      title: 'Сообщество',
+      items: [
+        ['public', 'Публичность', canManage(roomId)],
+        ['boosts', 'Бусты сервера', canManage(roomId)],
+        ['tag', 'Тег сервера', canManage(roomId)],
       ],
     },
     {
@@ -1102,6 +1302,9 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
         try {
           if (tab === 'overview') paintOverview();
           else if (tab === 'safety') await paintSafety();
+          else if (tab === 'public') await paintPublic();
+          else if (tab === 'boosts') await paintBoosts();
+          else if (tab === 'tag') await paintTag();
           else if (tab === 'roles') await paintRoles();
           else if (tab === 'members') await paintMembers();
           else if (tab === 'invites') await paintInvites();
@@ -1122,7 +1325,7 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
           <div class="cv2-ov">
             <label class="cv2-ov__banner">
               <span class="cv2-field__label">Обложка</span>
-              <span class="cv2-ov__banner-frame ${banner ? 'has-img' : ''}" ${banner ? `style="background-image:url('${esc(banner)}')"` : ''}>
+              <span class="cv2-ov__banner-frame ${banner ? 'has-img' : ''}" ${banner ? `style="background-image:url('${cssUrl(banner)}')"` : ''}>
                 <span class="cv2-ov__banner-hint">${IC.image(16)} 960×540</span>
               </span>
               <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden data-banner>
@@ -1186,6 +1389,136 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
         });
       };
 
+      const paintPublic = async () => {
+        const sid = roomSiteId(roomId);
+        await ensureServerSocial(sid);
+        const server = socialServer(sid);
+        bodyEl.innerHTML = `<div class="be-panel-title">Публичность</div>
+          <div class="stngs-panel-sub">В «Путешествие» попадают публичные серверы с бустами. Приватные и серверы без бустов туда не входят.</div>
+          <div class="cv2-social-set">
+            <label class="cv2-perm"><span><b>Публичный сервер</b><span>Может попасть в каталог «Путешествие», если на сервере есть бусты</span></span><input type="checkbox" data-public ${server?.public ? 'checked' : ''}><span class="cv2-switch"></span></label>
+            <label class="cv2-perm"><span><b>Сервер сообщества</b><span>Открытый сервер с описанием и тегами</span></span><input type="checkbox" data-community ${server?.community ? 'checked' : ''}><span class="cv2-switch"></span></label>
+            <label class="cv2-field"><span class="cv2-field__label">Описание</span><textarea class="cv2-input" data-desc rows="3" maxlength="300">${esc(server?.description || roomById(roomId)?.description || '')}</textarea></label>
+            <label class="cv2-field"><span class="cv2-field__label">Теги через запятую</span><input class="cv2-input" data-tags value="${esc((server?.tags || []).join(', '))}" placeholder="общение, проект"></label>
+            <button type="button" class="stngs-btn primary" data-save-public>Сохранить видимость</button>
+          </div>`;
+        bodyEl.querySelector('[data-save-public]')?.addEventListener('click', async () => {
+          try {
+            await setServerVisibility(sid, {
+              public: Boolean(bodyEl.querySelector<HTMLInputElement>('[data-public]')?.checked),
+              community: Boolean(bodyEl.querySelector<HTMLInputElement>('[data-community]')?.checked),
+              description: (bodyEl.querySelector('[data-desc]') as HTMLTextAreaElement).value.trim(),
+              tags: String((bodyEl.querySelector('[data-tags]') as HTMLInputElement).value || '')
+                .split(',')
+                .map((item) => item.trim())
+                .filter(Boolean),
+            });
+            toast('Настройки видимости сохранены', 'success');
+            void paintPublic();
+          } catch (e) {
+            toast(errText(e), 'error');
+          }
+        });
+      };
+
+      const paintBoosts = async () => {
+        const sid = roomSiteId(roomId);
+        await ensureServerSocial(sid);
+        const server = socialServer(sid);
+        const collect = boostCollectEnabled(server);
+        bodyEl.innerHTML = `<div class="be-panel-title">Бусты сервера</div>
+          <div class="stngs-panel-sub">Сбор бустов открывает функции сервера. Показ шкалы включает виджет «Нужно бустов» в списке каналов.</div>
+          <div class="cv2-social-set">
+            <label class="cv2-perm"><span><b>Собирать бусты</b><span>Если выключено, прогресс и функции буста на этом сервере не работают</span></span><input type="checkbox" data-boost-collect ${collect ? 'checked' : ''}><span class="cv2-switch"></span></label>
+            <label class="cv2-perm"><span><b>Показывать шкалу бустов</b><span>Виджет в списке каналов. По умолчанию скрыт</span></span><input type="checkbox" data-boost-widget ${server?.boostWidgetVisible ? 'checked' : ''} ${collect ? '' : 'disabled'}><span class="cv2-switch"></span></label>
+            <div class="stngs-panel-sub">Сейчас бустов: ${server?.boosts || 0} · уровень ${server?.boostLevel || 0}</div>
+            <button type="button" class="stngs-btn primary" data-save-boosts>Сохранить настройки бустов</button>
+          </div>`;
+        bodyEl.querySelector('[data-save-boosts]')?.addEventListener('click', async () => {
+          try {
+            const collectOn = Boolean(bodyEl.querySelector<HTMLInputElement>('[data-boost-collect]')?.checked);
+            await setServerVisibility(sid, {
+              boostCollectEnabled: collectOn,
+              boostWidgetVisible: collectOn && Boolean(bodyEl.querySelector<HTMLInputElement>('[data-boost-widget]')?.checked),
+            });
+            toast('Настройки бустов сохранены', 'success');
+            invalidate('sidebar');
+            void paintBoosts();
+          } catch (e) {
+            toast(errText(e), 'error');
+          }
+        });
+      };
+
+      const paintTag = async () => {
+        const sid = roomSiteId(roomId);
+        await ensureServerSocial(sid);
+        const server = socialServer(sid);
+        const unlocked = Boolean(server?.tagUnlocked);
+        const icons = tagIcons();
+        const currentIcon = server?.tag?.icon || 'tag_1';
+        const currentColor = tagCssColor(server?.tag?.color);
+        const fallbackIcons = icons.length ? icons : [{ id: 'tag_1', label: 'Tag 1', asset: 'assets/badges/discord/guilds/1.svg' }];
+        const currentAsset = fallbackIcons.find((item) => item.id === currentIcon)?.asset || 'assets/badges/discord/guilds/1.svg';
+        bodyEl.innerHTML = `<div class="be-panel-title">Тег сервера</div>
+          <div class="stngs-panel-sub">Короткий тег участник ставит себе сам. Бусты: ${server?.boosts || 0} · уровень ${server?.boostLevel || 0}${
+            !boostCollectEnabled(server) ? '. Сбор бустов выключен' : unlocked ? '' : '. Тег откроется после буста'
+          }.</div>
+          <div class="cv2-social-set">
+            <label class="cv2-field"><span class="cv2-field__label">Короткий тег</span><input class="cv2-input" data-tag-name maxlength="8" value="${esc(server?.tag?.name || '')}" ${unlocked ? '' : 'disabled'}></label>
+            <div class="cv2-field"><span class="cv2-field__label">Значок</span>
+              <div class="cv2-tag-icons">${fallbackIcons
+                .map(
+                  (icon) =>
+                    `<button type="button" class="cv2-tag-icons__btn ${icon.id === currentIcon ? 'is-on' : ''}" data-tag-icon="${esc(icon.id)}" data-tip="${esc(icon.label)}" ${unlocked ? '' : 'disabled'}><img src="${esc(badgeUrl(icon.asset))}" alt="${esc(icon.label)}"></button>`,
+                )
+                .join('')}</div>
+            </div>
+            ${colorFieldHtml('data-tag-color', currentColor, !unlocked)}
+            <div class="cv2-tag-preview" data-tag-preview style="--tag:${esc(currentColor)}">
+              ${tagIconHtml(currentAsset)}
+              <span class="cv2-tag-preview__name">${esc(server?.tag?.name || 'ТЕГ')}</span>
+            </div>
+            <button type="button" class="stngs-btn primary" data-save-tag ${unlocked ? '' : 'disabled'}>Сохранить тег</button>
+          </div>`;
+        let picked = currentIcon;
+        const preview = () => {
+          const name = (bodyEl.querySelector('[data-tag-name]') as HTMLInputElement).value.trim() || 'ТЕГ';
+          const color = tagCssColor(readColor(bodyEl, '[data-tag-color]'));
+          const box = bodyEl.querySelector<HTMLElement>('[data-tag-preview]');
+          if (!box) return;
+          // Цвет сразу красит силуэт значка, ещё до сохранения.
+          box.style.setProperty('--tag', color);
+          const icon = fallbackIcons.find((item) => item.id === picked);
+          applyTagIconMask(box.querySelector<HTMLElement>('.cv2-tag-ico'), icon?.asset || 'assets/badges/discord/guilds/1.svg');
+          const label = box.querySelector('.cv2-tag-preview__name');
+          if (label) label.textContent = name;
+        };
+        bodyEl.querySelectorAll<HTMLElement>('[data-tag-icon]').forEach((btn) =>
+          btn.addEventListener('click', () => {
+            picked = btn.dataset.tagIcon || 'tag_1';
+            bodyEl.querySelectorAll('[data-tag-icon]').forEach((node) => node.classList.toggle('is-on', node === btn));
+            preview();
+          }),
+        );
+        bodyEl.querySelector('[data-tag-name]')?.addEventListener('input', preview);
+        bindColorFields(bodyEl, () => preview());
+        bodyEl.querySelector('[data-save-tag]')?.addEventListener('click', async () => {
+          try {
+            await setServerTag(
+              sid,
+              (bodyEl.querySelector('[data-tag-name]') as HTMLInputElement).value.trim(),
+              picked,
+              tagCssColor(readColor(bodyEl, '[data-tag-color]')),
+            );
+            toast('Тег сервера сохранён', 'success');
+            void paintTag();
+          } catch (e) {
+            toast(errText(e), 'error');
+          }
+        });
+      };
+
       const paintRoles = async () => {
         const roles = unwrap<Role[]>(await S.api.cloudListRoles?.(roomId)) || [];
         if (roleSel == null || !roles.some((r) => r.id === roleSel)) roleSel = roles[0]?.id ?? null;
@@ -1198,23 +1531,25 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
               ${roles
                 .slice()
                 .sort((a, b) => (b.position || 0) - (a.position || 0))
-                .map((r) => `<button type="button" class="cv2-roles__item ${r.id === roleSel ? 'is-active' : ''}" data-role="${r.id}" draggable="true"><i style="background:${esc(r.color || '#99AAB5')}"></i><span>${esc(r.name)}</span></button>`)
+                .map((r) => `<button type="button" class="cv2-roles__item ${r.id === roleSel ? 'is-active' : ''}" data-role="${r.id}"><i style="background:${esc(r.color || '#99AAB5')}"></i><span>${esc(r.name)}</span></button>`)
                 .join('')}
             </div>
             <div class="cv2-roles__edit">${
               role
-                ? `<div class="cv2-roles__row">
-                    <label class="cv2-field"><span class="cv2-field__label">Название роли</span><input class="cv2-input" data-rname maxlength="40" value="${esc(role.name)}"></label>
-                    <label class="cv2-field is-color"><span class="cv2-field__label">Цвет</span><input type="color" data-rcolor value="${esc(role.color || '#99AAB5')}"></label>
+                ? `<div class="cv2-roles__form">
+                    <div class="cv2-roles__row">
+                      <label class="cv2-field"><span class="cv2-field__label">Название роли</span><input class="cv2-input" data-rname maxlength="40" value="${esc(role.name)}"></label>
+                      ${colorFieldHtml('data-rcolor', role.color || '#99AAB5')}
+                    </div>
+                    ${PERMS.map(
+                      ([title, list]) => `<div class="cv2-perms"><div class="cv2-perms__title">${title}</div>${list
+                        .map(
+                          ([key, label, hint]) => `<label class="cv2-perm"><span><b>${label}</b>${hint ? `<span>${hint}</span>` : ''}</span>
+                            <input type="checkbox" data-perm="${key}" ${role.permissions?.[key] ? 'checked' : ''}><span class="cv2-switch"></span></label>`,
+                        )
+                        .join('')}</div>`,
+                    ).join('')}
                   </div>
-                  ${PERMS.map(
-                    ([title, list]) => `<div class="cv2-perms"><div class="cv2-perms__title">${title}</div>${list
-                      .map(
-                        ([key, label, hint]) => `<label class="cv2-perm"><span><b>${label}</b>${hint ? `<span>${hint}</span>` : ''}</span>
-                          <input type="checkbox" data-perm="${key}" ${role.permissions?.[key] ? 'checked' : ''}><span class="cv2-switch"></span></label>`,
-                      )
-                      .join('')}</div>`,
-                  ).join('')}
                   <div class="cv2-roles__foot">
                     <button type="button" class="stngs-btn danger sm" data-rdel>Удалить роль</button>
                     <button type="button" class="stngs-btn primary" data-rsave>Сохранить</button>
@@ -1222,65 +1557,18 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
                 : '<div class="cv2-empty"><div class="cv2-empty__text">Ролей пока нет. Создайте первую.</div></div>'
             }</div>
           </div>`;
-        let roleDragged = false;
+        bindColorFields(bodyEl);
+        bindRoleReorder(bodyEl, roles, roomId, () => roleBusy, (busy) => {
+          roleBusy = busy;
+        }, () => paint());
         bodyEl.querySelectorAll<HTMLElement>('[data-role]').forEach((b) => {
           b.addEventListener('click', () => {
-            if (roleDragged) {
-              roleDragged = false;
+            if (b.dataset.dragged === '1') {
+              b.dataset.dragged = '';
               return;
             }
             roleSel = Number(b.dataset.role);
             void paint();
-          });
-          b.addEventListener('dragstart', (ev) => {
-            roleDragged = true;
-            b.classList.add('is-drag');
-            ev.dataTransfer?.setData('text/plain', String(b.dataset.role || ''));
-            if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
-          });
-          b.addEventListener('dragend', () => b.classList.remove('is-drag'));
-          b.addEventListener('dragover', (ev) => {
-            ev.preventDefault();
-            b.classList.add('is-drop');
-          });
-          b.addEventListener('dragleave', () => b.classList.remove('is-drop'));
-          b.addEventListener('drop', (ev) => {
-            ev.preventDefault();
-            b.classList.remove('is-drop');
-            const from = Number(ev.dataTransfer?.getData('text/plain'));
-            const to = Number(b.dataset.role);
-            if (!from || from === to || roleBusy) return;
-            const ordered = roles.slice().sort((a, c) => (c.position || 0) - (a.position || 0));
-            const fromI = ordered.findIndex((r) => r.id === from);
-            const toI = ordered.findIndex((r) => r.id === to);
-            if (fromI < 0 || toI < 0) return;
-            const [moved] = ordered.splice(fromI, 1);
-            if (!moved) return;
-            ordered.splice(toI, 0, moved);
-            roleBusy = true;
-            void (async () => {
-              try {
-                await Promise.all(
-                  ordered.map((r, i) => {
-                    const position = ordered.length - i;
-                    if ((r.position || 0) === position) return Promise.resolve();
-                    return S.api.cloudUpdateRole?.(roomId, r.id, {
-                      name: r.name,
-                      color: r.color,
-                      permissions: r.permissions || {},
-                      position,
-                    });
-                  }),
-                );
-                await loadDetail(roomId);
-                invalidate('aside', 'sidebar');
-                void paint();
-              } catch (err) {
-                toast(errText(err), 'error');
-              } finally {
-                roleBusy = false;
-              }
-            })();
           });
         });
         bodyEl.querySelector('[data-new]')?.addEventListener('click', async (e) => {
@@ -1306,7 +1594,7 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
             unwrap(
               await S.api.cloudUpdateRole?.(roomId, role.id, {
                 name: (bodyEl.querySelector('[data-rname]') as HTMLInputElement).value.trim() || role.name,
-                color: (bodyEl.querySelector('[data-rcolor]') as HTMLInputElement).value,
+                color: readColor(bodyEl, '[data-rcolor]'),
                 permissions,
               }),
             );
@@ -1698,7 +1986,7 @@ export function serverSettingsModal(roomId: number, start: SettingsTab = 'overvi
           unwrap(await S.api.cloudDeleteRoom?.(roomId));
           close();
           await loadLists();
-          S.view = { kind: 'friends', tab: 'online' };
+          S.view = { kind: 'friends', tab: 'all' };
           invalidate('rail', 'sidebar', 'main', 'aside');
           toast('Сервер удалён', 'success');
         } catch (e) {
@@ -1814,17 +2102,35 @@ export function audioSettingsModal(): void {
     ctx = null;
   };
   openModal({
-    width: 520,
-    title: 'Голос и звук',
-    body: `<div class="cv2-audio">
-      <label class="cv2-field"><span class="cv2-field__label">Устройство ввода</span><select class="cv2-input" data-in><option value="">По умолчанию</option></select></label>
-      <label class="cv2-field"><span class="cv2-field__label">Устройство вывода</span><select class="cv2-input" data-out><option value="">По умолчанию</option></select></label>
-      <div class="cv2-field"><span class="cv2-field__label">Проверка микрофона</span>
-        <div class="cv2-audio__test"><button type="button" class="stngs-btn primary sm" data-test>Проверить</button><div class="cv2-meter"><i data-meter></i></div></div>
-        <span class="cv2-field__hint">Скажите что-нибудь — полоска покажет уровень сигнала.</span>
+    bare: true,
+    cls: 'build-editor is-user-settings',
+    width: 960,
+    body: `<div class="build-editor-header">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <div class="modal-header-title">Настройки пользователя</div>
+          <div class="modal-header-sub">${esc(S.me.username || 'Вы')}</div>
+        </div>
+      </div>
+      <button type="button" class="modal-close" data-modal-close aria-label="Закрыть">${MODAL_CLOSE_SVG}</button>
+    </div>
+    <div class="build-editor-body">
+      <div class="build-editor-sidebar">
+        <div class="stngs-group-title">Настройки приложения</div>
+        <button type="button" class="be-tab active" data-tab="voice">Голос и звук</button>
+      </div>
+      <div class="build-editor-content">
+        <div class="cv2-audio">
+          <div class="stngs-panel-title">Голос и звук</div>
+          <label class="cv2-field"><span class="cv2-field__label">Устройство ввода</span><select class="cv2-input" data-in><option value="">По умолчанию</option></select></label>
+          <label class="cv2-field"><span class="cv2-field__label">Устройство вывода</span><select class="cv2-input" data-out><option value="">По умолчанию</option></select></label>
+          <div class="cv2-field"><span class="cv2-field__label">Проверка микрофона</span>
+            <div class="cv2-audio__test"><button type="button" class="stngs-btn primary sm" data-test>Проверить</button><div class="cv2-meter"><i data-meter></i></div></div>
+            <span class="cv2-field__hint">Скажите что-нибудь — полоска покажет уровень сигнала.</span>
+          </div>
+        </div>
       </div>
     </div>`,
-    actions: [{ label: 'Готово', kind: 'primary' }],
     onClose: stopTest,
     onMount: (box) => {
       const inSel = box.querySelector('[data-in]') as HTMLSelectElement;
@@ -1978,5 +2284,81 @@ export function quickSwitcher(): void {
       });
       paint();
     },
+  });
+}
+
+/** Модалка выбора тега: человек сам ставит тег сервера себе, с превью в ленте чата. */
+export async function useServerTagModal(roomId: number): Promise<void> {
+  const sid = roomSiteId(roomId);
+  await ensureServerSocial(sid);
+  const server = socialServer(sid);
+  const room = roomById(roomId);
+  const serverName = server?.name || room?.name || 'Сервер';
+  const tag = server?.tag;
+  const collect = boostCollectEnabled(server);
+  const unlocked = Boolean(server?.tagUnlocked);
+  const icons = tagIcons();
+  const asset = icons.find((item) => item.id === (tag?.icon || 'tag_1'))?.asset || 'assets/badges/discord/guilds/1.svg';
+  const color = tagCssColor(tag?.color);
+  const me = S.me.id != null ? userOf(S.me.id) : null;
+  const mySocial = S.me.id != null ? socialUser(S.me.id) || (S.me.key ? socialUser(S.me.key) : null) : null;
+  const already = mySocial?.guildTag?.serverId === sid;
+  const other = mySocial?.guildTag?.serverId && mySocial.guildTag.serverId !== sid ? mySocial.guildTag.serverName || mySocial.guildTag.name : '';
+  const canUse = Boolean(tag?.name) && collect && unlocked;
+  const preview = canUse
+    ? `<div class="cv2-taguse__preview">
+        <div class="cv2-taguse__msg">
+          ${avatarHtml(me?.username || S.me.username || 'Вы', me?.avatar_url || S.me.avatar, me?.avatar_color || S.me.color, { size: 40 })}
+          <div class="cv2-taguse__body">
+            <div class="cv2-taguse__head">
+              <span class="cv2-taguse__nick">${esc(me?.username || S.me.username || 'Вы')}</span>
+              <span class="cv2-nick-tag" style="--tag:${esc(color)}">${tagIconHtml(asset, 12)}<span>${esc(tag?.name || '')}</span></span>
+              <span class="cv2-taguse__time">сегодня</span>
+            </div>
+            <div class="cv2-taguse__text">Так тег будет выглядеть рядом с вашим именем в чате.</div>
+          </div>
+        </div>
+      </div>`
+    : `<div class="cv2-empty"><div class="cv2-empty__text">${
+        !collect
+          ? 'На этом сервере выключен сбор бустов, поэтому тег сейчас недоступен.'
+          : !unlocked
+            ? 'Тег откроется после буста сервера.'
+            : 'У сервера ещё не настроен короткий тег.'
+      }</div></div>`;
+  openModal({
+    title: 'Использовать этот тег сервера',
+    sub: canUse
+      ? other
+        ? `Сейчас у вас стоит тег «${other}». Новый выбор заменит его.`
+        : 'Тег появится рядом с именем в чатах, в списке участников и на карточке профиля.'
+      : serverName,
+    width: 440,
+    body: `<div class="cv2-taguse">
+      <div class="cv2-taguse__server">${esc(serverName)}</div>
+      ${preview}
+    </div>`,
+    actions: [
+      { label: 'Закрыть', kind: 'ghost' },
+      ...(canUse
+        ? [
+            {
+              label: already ? 'Тег уже используется' : 'Использовать тег',
+              kind: 'primary' as const,
+              onClick: async () => {
+                if (already) return;
+                try {
+                  await setMyGuildTag(sid);
+                  toast('Тег сервера установлен', 'success');
+                  invalidate('aside', 'main');
+                } catch (error) {
+                  toast(errText(error), 'error');
+                  return false;
+                }
+              },
+            },
+          ]
+        : []),
+    ],
   });
 }

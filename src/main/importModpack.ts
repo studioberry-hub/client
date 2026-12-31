@@ -1095,14 +1095,14 @@ export function inspectLocalModpack(archivePath: string): ModpackInspect {
   };
 }
 
-function forgeCdnUrl(fileId: number, fileName: string): string {
+export function forgeCdnUrl(fileId: number, fileName: string): string {
   const n = Math.floor(fileId / 1000);
   const m = fileId % 1000;
   return `https://mediafilez.forgecdn.net/files/${n}/${m}/${encodeURIComponent(fileName)}`;
 }
 
 /** Метаданные файла CF через наш каталог (ключ API на сервере). */
-async function resolveCurseFileViaCatalog(
+export async function resolveCurseFileViaCatalog(
   projectId: number,
   fileId: number,
 ): Promise<{ filename: string; url: string; size?: number; sha1?: string } | null> {

@@ -1401,12 +1401,6 @@ class InstallerApp:
                 if not self.install_dir.is_dir():
                     self.emit_done(self.uninstall_summary(self.read_version(), 0))
                     return True
-                leftover = [
-                    p for p in self.install_dir.rglob("*") if p.is_file()
-                ]
-                if len(leftover) <= 2:
-                    self.emit_done(self.uninstall_summary(self.read_version(), 0))
-                    return True
                 return False
             exe = self.find_exe()
             if exe is None:
@@ -1698,14 +1692,207 @@ class InstallerApp:
             _log("Registry protocol cleanup raised:", e)
 
     def kill_client(self):
+        # Клиент и updater держат asar и dll: без их остановки папка удаляется не целиком.
+        for image in (CLIENT_EXE, "updater.exe"):
+            try:
+                subprocess.run(
+                    ["taskkill", "/IM", image, "/F"],
+                    capture_output=True, timeout=10,
+                    creationflags=0x08000000,
+                )
+            except Exception:
+                pass
+        self._kill_processes_in_install_dir()
+        for _ in range(20):
+            if not self._install_dir_busy():
+                break
+            time.sleep(0.15)
+            for image in (CLIENT_EXE, "updater.exe"):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/IM", image, "/F"],
+                        capture_output=True, timeout=10,
+                        creationflags=0x08000000,
+                    )
+                except Exception:
+                    pass
+            self._kill_processes_in_install_dir()
+
+    def _kill_processes_in_install_dir(self):
+        root = str(self.install_dir.resolve()).lower()
+        own = os.getpid()
         try:
-            subprocess.run(
-                ["taskkill", "/IM", CLIENT_EXE, "/F"],
-                capture_output=True, timeout=10,
-                creationflags=0x08000000,
-            )
+            import ctypes
+            from ctypes import wintypes
         except Exception:
+            return
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_TERMINATE = 0x0001
+        kernel32 = ctypes.windll.kernel32
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snapshot == -1:
+            return
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        try:
+            more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                pid = int(entry.th32ProcessID)
+                if pid and pid != own:
+                    path = self._process_image(pid)
+                    if path and (path == root or path.startswith(root + os.sep)):
+                        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                        if handle:
+                            kernel32.TerminateProcess(handle, 1)
+                            kernel32.CloseHandle(handle)
+                more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+
+    def _process_image(self, pid):
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value.lower()
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _install_dir_busy(self):
+        root = str(self.install_dir.resolve()).lower()
+        own = os.getpid()
+        # Достаточно увидеть живой процесс из каталога установки.
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snapshot == -1:
+                return False
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            try:
+                more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+                while more:
+                    pid = int(entry.th32ProcessID)
+                    if pid and pid != own:
+                        path = self._process_image(pid)
+                        if path and (path == root or path.startswith(root + os.sep)):
+                            return True
+                    more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            finally:
+                kernel32.CloseHandle(snapshot)
+        except Exception:
+            return False
+        return False
+
+    def leave_install_dir(self):
+        # Windows не даёт удалить каталог, пока он остаётся текущей папкой процесса.
+        try:
+            cwd = Path.cwd().resolve()
+            root = self.install_dir.resolve()
+            if cwd == root or root in cwd.parents:
+                os.chdir(tempfile.gettempdir())
+        except OSError:
             pass
+
+    def wipe_install_dir(self):
+        """Удаляет каталог установки целиком и сообщает, если файлы остались."""
+        if not self.install_dir.exists():
+            return
+        self.leave_install_dir()
+        last_error = ""
+        # Занятый файл не останавливает удаление остальных файлов папки.
+        # Повтор короткий: долгий цикл оставлял окно на удалении файлов.
+        for attempt in range(12):
+            if attempt and attempt % 4 == 0:
+                self.kill_client()
+            failed = []
+            self._wipe_into(self.install_dir, failed)
+            try:
+                self.install_dir.rmdir()
+            except OSError:
+                pass
+            if not self.install_dir.exists():
+                return
+            last_error = ", ".join(failed[:4]) if failed else "папка всё ещё на месте"
+            time.sleep(0.4)
+        raise RuntimeError(
+            "Не удалось удалить файлы клиента: " + last_error
+        )
+
+    def _wipe_into(self, path, failed):
+        try:
+            entries = list(path.iterdir())
+        except OSError as error:
+            failed.append(f"{path} ({error})")
+            return
+        own = None
+        if getattr(sys, "frozen", False):
+            try:
+                own = Path(sys.executable).resolve()
+            except OSError:
+                own = None
+        for entry in entries:
+            if entry.is_dir():
+                self._wipe_into(entry, failed)
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
+                continue
+            try:
+                if own is not None and entry.resolve() == own:
+                    failed.append(str(entry))
+                    continue
+            except OSError:
+                pass
+            try:
+                os.chmod(entry, 0o666)
+            except OSError:
+                pass
+            try:
+                entry.unlink()
+            except OSError as error:
+                failed.append(f"{entry.name} ({error})")
 
     def relocate_self(self):
         if not getattr(sys, "frozen", False):
@@ -1748,7 +1935,7 @@ class InstallerApp:
                 return
             self.relocated = self.relocate_self()
             if self.install_dir.is_dir():
-                shutil.rmtree(self.install_dir, ignore_errors=True)
+                self.wipe_install_dir()
             self.install_dir.mkdir(parents=True, exist_ok=True)
             self.extract_zip(tmp_zip)
             exe = self.find_exe()
@@ -1803,10 +1990,9 @@ class InstallerApp:
         version = self.read_version()
         freed = dir_size(self.install_dir) if self.install_dir.is_dir() else 0
         self.kill_client()
-        time.sleep(0.4)
         self.relocated = self.relocate_self()
         if self.install_dir.is_dir():
-            shutil.rmtree(self.install_dir, ignore_errors=True)
+            self.wipe_install_dir()
         try:
             self.remove_registry()
         except Exception as e:

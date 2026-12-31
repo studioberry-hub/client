@@ -1,0 +1,5 @@
+<!-- Оригинальный значок публичного сервера Undefined Client. -->
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="8" cy="8" r="6.25" stroke="#3BA55D" stroke-width="1.5"/>
+  <path d="M2.4 8h11.2M8 2.4c1.8 1.7 2.7 3.6 2.7 5.6S9.8 11.9 8 13.6C6.2 11.9 5.3 10 5.3 8S6.2 4.1 8 2.4Z" stroke="#3BA55D" stroke-width="1.3"/>
+</svg>

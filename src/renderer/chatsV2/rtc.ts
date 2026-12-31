@@ -3,6 +3,20 @@
 import { S, allVoiceChannels, channelAllows, getProfile, invalidate, errText, rememberUser, unwrap } from './store';
 import { playGsSound, startCallRing, stopCallRing } from './sounds';
 import { sameId } from './util';
+import {
+  capturePicked,
+  chooseScreenSource,
+  clampScreenSettings,
+  currentScreenFps,
+  currentScreenMbps,
+  rememberSelfScreenSource,
+  retuneLiveCapture,
+  screenCaptureBox,
+  screenMode,
+  stopNativeCapture,
+  streamQualityLabel,
+} from './screen';
+import { ensureUserSocial } from './social';
 
 type WsSend = (p: Record<string, unknown>) => Promise<unknown>;
 type Notify = (text: string, kind?: 'info' | 'error') => void;
@@ -12,7 +26,10 @@ let notify: Notify = () => undefined;
 
 export function rtcInit(send: WsSend, toast: Notify): void {
   wsSend = send;
-  notify = toast;
+  notify = (text, kind) => {
+    if (kind === 'error') noteCallLog(text);
+    toast(text, kind);
+  };
 }
 
 // ===== Настройки устройств и громкости =====
@@ -93,6 +110,14 @@ export const V = {
   joinedAt: 0,
   /** RTT выбранной пары ICE, миллисекунды. null — ещё нет статистики. */
   pingMs: null as number | null,
+  /** Последние замеры RTT для графика. */
+  pingHist: [] as number[],
+  /** DTLS поднят на медиа-соединении. */
+  secure: false,
+  pingHost: '',
+  screenSharers: new Set<number>(),
+  watchUid: null as number | null,
+  watchSelfDismissed: false,
 };
 
 export type CallPhase = 'outgoing' | 'incoming' | 'connecting' | 'active';
@@ -103,6 +128,8 @@ export const C = {
   startedAt: 0,
   remoteSpeaking: false,
   peerMuted: false,
+  screenSharing: false,
+  remoteScreenSharing: false,
 };
 
 let localStream: MediaStream | null = null;
@@ -112,7 +139,45 @@ const peers = new Map<number, RTCPeerConnection>();
 const pendingIce = new Map<number, RTCIceCandidateInit[]>();
 let callPc: RTCPeerConnection | null = null;
 let callIce: RTCIceCandidateInit[] = [];
+let callLocalSdp: RTCSessionDescriptionInit | null = null;
+let callSentIce: RTCIceCandidateInit[] = [];
+let callRetryAt = 0;
 let ringTimer: number | null = null;
+
+/** Пока разговор не поднялся, повторяем последний сигнал: первый легко теряется между клиентами. */
+async function retryCallSignal(): Promise<void> {
+  if (!C.peerId || (C.phase !== 'outgoing' && C.phase !== 'connecting')) return;
+  if (C.phase === 'connecting' && callPc?.connectionState === 'connected') return;
+  const now = Date.now();
+  if (now - callRetryAt < 3000) return;
+  callRetryAt = now;
+  const peerId = C.peerId;
+  if (C.phase === 'outgoing') {
+    await wsSend({ type: 'call_ring', to_id: peerId, target_id: peerId, caller_name: S.me.username }).catch(() => undefined);
+    return;
+  }
+  if (callPc?.remoteDescription && callLocalSdp?.type === 'answer') {
+    await wsSend({ type: 'call_sdp_answer', to_id: peerId, target_id: peerId, sdp: callLocalSdp }).catch(() => undefined);
+    return;
+  }
+  // Ответ уже принят, а медиа ещё нет: ранние кандидаты могли не дойти до пира.
+  if (callPc?.remoteDescription && callLocalSdp?.type === 'offer') {
+    for (const candidate of callSentIce) {
+      await wsSend({ type: 'call_ice', to_id: peerId, target_id: peerId, candidate }).catch(() => undefined);
+    }
+    return;
+  }
+  if (!callPc || callPc.remoteDescription) return;
+  if (!callPc.localDescription) {
+    await wsSend({ type: 'call_answer', to_id: peerId, target_id: peerId }).catch(() => undefined);
+    return;
+  }
+  if (callLocalSdp?.type !== 'offer') return;
+  await wsSend({ type: 'call_sdp_offer', to_id: peerId, target_id: peerId, sdp: callLocalSdp }).catch(() => undefined);
+  for (const candidate of callSentIce) {
+    await wsSend({ type: 'call_ice', to_id: peerId, target_id: peerId, candidate }).catch(() => undefined);
+  }
+}
 
 function allPcs(): RTCPeerConnection[] {
   return [...peers.values(), ...(callPc ? [callPc] : [])];
@@ -120,112 +185,216 @@ function allPcs(): RTCPeerConnection[] {
 
 let lastRtcAt = 0;
 let lastProbeAt = 0;
+let lastLogPingAt = 0;
 const offerRetryAt = new Map<number, number>();
+const PING_HIST = 48;
+const CALL_LOG_MAX = 80;
+
+export type CallLogLine = { at: number; text: string };
+
+const callLog: CallLogLine[] = [];
 
 type RttRow = RTCStats & {
   currentRoundTripTime?: number;
   roundTripTime?: number;
+  totalRoundTripTime?: number;
+  responsesReceived?: number;
   state?: string;
   nominated?: boolean;
   selected?: boolean;
   selectedCandidatePairId?: string;
+  dtlsState?: string;
+  srtpCipher?: string;
 };
 
-/** RTT выбранной ICE-пары или remote-inbound, в миллисекундах. */
-function rttFromStats(stats: RTCStatsReport): number | null {
+function secToMs(sec?: number): number | null {
+  if (typeof sec !== 'number' || !(sec > 0) || !Number.isFinite(sec)) return null;
+  const ms = Math.round(sec * 1000);
+  return ms > 0 && ms < 15000 ? ms : null;
+}
+
+function median(values: number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)] ?? null;
+}
+
+/** RTT только выбранной ICE-пары текущего звонка, без чужих succeeded-кандидатов. */
+function rttFromStats(stats: RTCStatsReport): { ms: number | null; secure: boolean } {
   let selectedId = '';
+  let secure = false;
   stats.forEach((report) => {
     const row = report as RttRow;
-    if (row.type === 'transport' && row.selectedCandidatePairId) selectedId = String(row.selectedCandidatePairId);
+    if (row.type === 'transport') {
+      if (row.selectedCandidatePairId) selectedId = String(row.selectedCandidatePairId);
+      if (row.dtlsState === 'connected' || Boolean(row.srtpCipher)) secure = true;
+    }
   });
-  let best: number | null = null;
-  const take = (sec?: number) => {
-    if (typeof sec !== 'number' || !(sec > 0)) return;
-    const ms = Math.round(sec * 1000);
-    if (ms > 0 && (best == null || ms < best)) best = ms;
-  };
+  let selected: number | null = null;
+  let inbound: number | null = null;
   stats.forEach((report) => {
     const row = report as RttRow;
     if (row.type === 'candidate-pair') {
-      const live = row.id === selectedId || row.selected || row.nominated || row.state === 'succeeded';
-      if (!live) return;
-      take(row.currentRoundTripTime);
+      const chosen = selectedId ? row.id === selectedId : Boolean(row.nominated || row.selected);
+      if (!chosen) return;
+      selected = secToMs(row.currentRoundTripTime);
+      if (selected == null && row.totalRoundTripTime && row.responsesReceived) {
+        selected = secToMs(row.totalRoundTripTime / row.responsesReceived);
+      }
       return;
     }
-    if (row.type === 'remote-inbound-rtp') take(row.roundTripTime);
+    if (row.type === 'remote-inbound-rtp') {
+      const ms = secToMs(row.roundTripTime);
+      if (ms != null) inbound = ms;
+    }
   });
-  return best;
+  return { ms: selected ?? inbound, secure };
 }
 
-/** Серверный RTT из pong, если голосового RTT ещё нет (один в канале). */
+function pushPing(ms: number): void {
+  V.pingMs = ms;
+  V.pingHist.push(ms);
+  if (V.pingHist.length > PING_HIST) V.pingHist.splice(0, V.pingHist.length - PING_HIST);
+  const now = Date.now();
+  if (now - lastLogPingAt >= 5000) {
+    lastLogPingAt = now;
+    noteCallLog(`пинг ${ms} мс`);
+  }
+}
+
+export function pingAverage(): number | null {
+  return median(V.pingHist);
+}
+
+export function callLogLines(): CallLogLine[] {
+  return callLog.slice();
+}
+
+export function noteCallLog(text: string): void {
+  const clean = String(text || '')
+    .replace(/(token|bearer|authorization|sdp|candidate|ice-pwd|ice-ufrag|password|secret|key)\s*[:=]\s*\S+/gi, '$1=[скрыто]')
+    .replace(/\b[A-Za-z0-9_-]{24,}\.[A-Za-z0-9._-]{10,}\b/g, '[скрыто]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  if (!clean) return;
+  callLog.push({ at: Date.now(), text: clean });
+  if (callLog.length > CALL_LOG_MAX) callLog.splice(0, callLog.length - CALL_LOG_MAX);
+}
+
+export function resetCallLog(reason: string): void {
+  callLog.length = 0;
+  lastLogPingAt = 0;
+  V.pingHist = [];
+  noteCallLog(reason);
+}
+
+/** RTT голосового реле, если медиа ещё не дало выбранную пару. */
 export function noteServerPing(ms: number): void {
   if (!V.channelId && C.phase !== 'active' && C.phase !== 'connecting') return;
   if (!(ms > 0)) return;
   if (Date.now() - lastRtcAt < 2500) return;
-  V.pingMs = Math.round(ms);
+  pushPing(Math.round(ms));
 }
 
-function voiceRelayHost(): string {
+/** Старый релей больше не отвечает на STUN. Живой голосовой сервер — московский origin. */
+const VOICE_RELAY = '46.149.68.113';
+const RETIRED_RELAY = '201.34.133.15';
+
+function liveRelayHost(host: string): string {
+  const name = String(host || '').trim();
+  if (!name || name === RETIRED_RELAY) return VOICE_RELAY;
+  return name;
+}
+
+/** Сервер ещё может отдать старый адрес релея. Клиент направляет ICE на живой хост. */
+function rewriteIceServers(list: RTCIceServer[]): RTCIceServer[] {
+  return list.map((server) => {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    const next = urls.map((url) => String(url || '').replace(RETIRED_RELAY, VOICE_RELAY));
+    return { ...server, urls: Array.isArray(server.urls) ? next : next[0] };
+  });
+}
+
+export function voiceRelayHost(): string {
   const servers = ice.iceServers || [];
   for (const server of servers) {
     const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
     for (const url of urls) {
-      const match = String(url || '').match(/^(?:stun|turn):([^:?/]+)/i);
+      const match = String(url || '').match(/^(?:stun|turn)s?:([^:?/]+)/i);
       const host = match?.[1] || '';
-      if (host && host !== 'stun.l.google.com') return host;
+      if (host && host !== 'stun.l.google.com') return liveRelayHost(host);
     }
   }
-  return '';
+  return liveRelayHost(V.pingHost);
 }
 
-/** Пинг голосового канала: RTT медиа, иначе время до голосового реле. */
+// Уже созданные peer лежат в модуле, не на window. Публикация только для чтения DevTools: микрофон не трогаем.
+function publishVoiceProbe(): void {
+  const pcs = allPcs();
+  const probe = window as unknown as { __ucRtc?: RTCPeerConnection[]; __ucVoice?: Record<string, unknown> };
+  probe.__ucRtc = pcs;
+  probe.__ucVoice = {
+    channelId: V.channelId,
+    roomId: V.roomId,
+    connecting: V.connecting,
+    phase: C.phase,
+    pingMs: V.pingMs,
+    pingAvg: pingAverage(),
+    secure: V.secure,
+    host: voiceRelayHost(),
+    peerCount: pcs.length,
+  };
+}
+
+/** Пинг звонка: RTT выбранной пары до пира или реле, без HTTP мастера и без времени установки. */
 export async function sampleVoicePing(): Promise<void> {
-  const inVoice = Boolean(V.channelId) || C.phase === 'active' || C.phase === 'connecting';
+  const inVoice = Boolean(V.channelId) || C.phase === 'active' || C.phase === 'connecting' || C.phase === 'outgoing';
   if (!inVoice) {
     V.pingMs = null;
+    V.secure = false;
     lastRtcAt = 0;
-    return;
   }
-  let best: number | null = null;
+  publishVoiceProbe();
+  if (!inVoice) return;
+  const samples: number[] = [];
+  let secure = false;
   for (const pc of allPcs()) {
     try {
-      const ms = rttFromStats(await pc.getStats());
-      if (ms != null && (best == null || ms < best)) best = ms;
+      const row = rttFromStats(await pc.getStats());
+      if (row.secure) secure = true;
+      if (row.ms != null) samples.push(row.ms);
     } catch {
       /* статистика недоступна, пока соединение не поднято */
     }
   }
+  V.secure = secure;
   if (V.channelId) nudgeVoicePeers();
-  if (best != null) {
+  if (C.phase === 'outgoing' || C.phase === 'connecting') void retryCallSignal();
+  const media = median(samples);
+  if (media != null) {
     lastRtcAt = Date.now();
-    V.pingMs = best;
+    V.pingHost = voiceRelayHost();
+    pushPing(media);
+    publishVoiceProbe();
     return;
   }
   if (!iceLoaded) await loadIce();
   const host = voiceRelayHost();
+  V.pingHost = host;
+  const now = performance.now();
+  if (now - lastProbeAt < 3000) return;
+  lastProbeAt = now;
   const probe = (window as unknown as {
     electronAPI?: { voiceRelayRtt?: (host: string) => Promise<number | null> };
   }).electronAPI?.voiceRelayRtt;
   if (host && probe) {
     try {
       const ms = await probe(host);
-      if (ms && ms > 0) {
-        noteServerPing(ms);
-        return;
-      }
+      if (ms && ms > 0) noteServerPing(ms);
     } catch {
-      /* остаётся запасной запрос ниже */
+      /* реле не ответило — оставляем последний медиа-замер */
     }
-  }
-  const now = performance.now();
-  if (now - lastProbeAt < 3000) return;
-  lastProbeAt = now;
-  try {
-    const sent = (await wsSend({ type: 'ping' })) as { ms?: number } | null;
-    const ms = Number(sent?.ms);
-    if (ms > 0) noteServerPing(ms);
-  } catch {
-    /* мастер недоступен — оставляем последнее значение */
   }
 }
 
@@ -243,6 +412,24 @@ function nudgeVoicePeers(): void {
     if (pc) dropPeer(uid);
     void createPeer(uid, true);
   }
+}
+
+/** Оффер тем, кого ещё нет в mesh. Отвечающая сторона ждёт vc_offer. */
+async function syncVoicePeers(): Promise<void> {
+  if (!V.channelId) return;
+  for (const uid of channelMembers(V.channelId)) {
+    if (sameId(uid, S.me.id) || !shouldOffer(uid) || peers.has(uid)) continue;
+    await createPeer(uid, true);
+  }
+}
+
+// Сигналы медиа, которые пришли по SSE раньше, чем закончился HTTP-вход.
+const queuedMedia: Record<string, any>[] = [];
+
+async function flushQueuedMedia(): Promise<void> {
+  if (!V.channelId || !queuedMedia.length) return;
+  const batch = queuedMedia.splice(0);
+  for (const msg of batch) await handleVc(msg);
 }
 
 function audioRoot(): HTMLElement {
@@ -343,7 +530,7 @@ async function loadIce(force = false): Promise<void> {
     const res = await S.api.cloudRtcConfig?.();
     const list = res?.data?.iceServers || res?.iceServers;
     if (Array.isArray(list) && list.length) {
-      ice = { iceServers: list as RTCIceServer[] };
+      ice = { iceServers: rewriteIceServers(list as RTCIceServer[]) };
       iceLoaded = true;
       iceAt = Date.now();
     }
@@ -519,6 +706,7 @@ function dropPeer(uid: number): void {
   }
   peers.delete(uid);
   dropAudio(uid);
+  detachVcScreen(uid);
   V.speaking.delete(uid);
 }
 
@@ -529,19 +717,25 @@ async function createPeer(uid: number, offerer: boolean): Promise<RTCPeerConnect
   const pc = new RTCPeerConnection(ice);
   peers.set(uid, pc);
   stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+  if (screenStream) addScreenSender(pc, screenStream);
   pc.onicecandidate = (e) => {
     if (!e.candidate || !V.channelId) return;
     void wsSend({ type: 'vc_ice', voice_channel_id: V.channelId, target_id: uid, to_id: uid, candidate: iceJson(e.candidate) });
   };
   pc.ontrack = (e) => {
-    void attachAudio(uid, e.streams[0] || new MediaStream([e.track]));
+    const remote = e.streams[0] || new MediaStream([e.track]);
+    if (e.track.kind === 'video') attachVcRemoteScreen(uid, remote);
+    else if (document.getElementById(`cv2-audio-${uid}`)) playScreenAudio(uid, remote);
+    else void attachAudio(uid, remote);
   };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'failed') {
+      noteCallLog(`обрыв связи с участником ${uid}`);
       // Переподключение: оффер всегда делает участник с меньшим id
       dropPeer(uid);
       if (shouldOffer(uid) && V.channelId) void createPeer(uid, true);
     }
+    if (pc.connectionState === 'disconnected') noteCallLog(`связь с участником ${uid} прервана`);
   };
   if (offerer) {
     const offer = await pc.createOffer({ offerToReceiveAudio: true });
@@ -579,9 +773,13 @@ export async function vcJoin(channelId: number, roomId: number): Promise<boolean
     invalidate('voice', 'sidebar', 'main');
     return false;
   }
+  let joined: { can_speak?: boolean; started_at?: number | null; members?: { id: number; username?: string; self_muted?: boolean; self_deafened?: boolean; server_muted?: boolean }[] } | null = null;
   try {
-    const r = unwrap<{ can_speak?: boolean }>(await S.api.cloudJoinVoiceChannel?.(channelId), 'Не удалось подключиться');
-    V.canSpeak = r?.can_speak !== false;
+    joined = unwrap<{ can_speak?: boolean; members?: { id: number; username?: string; self_muted?: boolean; self_deafened?: boolean; server_muted?: boolean }[] }>(
+      await S.api.cloudJoinVoiceChannel?.(channelId),
+      'Не удалось подключиться',
+    );
+    V.canSpeak = joined?.can_speak !== false;
   } catch (e) {
     V.connecting = false;
     releaseMic();
@@ -591,16 +789,30 @@ export async function vcJoin(channelId: number, roomId: number): Promise<boolean
   }
   V.channelId = channelId;
   V.roomId = roomId;
+  resetCallLog(`вход в голосовой канал ${channelId}`);
+  publishVoiceProbe();
   if (voice && !channelAllows(roomId, voice, 'speak')) {
     V.canSpeak = false;
     V.muted = true;
   }
-  V.joinedAt = Date.now();
+  // Длительность созвона общая: серверное время старта канала, а не момент своего входа.
+  V.joinedAt = Number(joined?.started_at) || Date.now();
+  if (joined?.started_at) S.voiceStarted.set(channelId, Number(joined.started_at));
   V.connecting = false;
   S.voiceRoom.set(channelId, roomId);
-  if (S.me.id) setChannelMembers(channelId, [...channelMembers(channelId), S.me.id]);
+  const fromHttp = (joined?.members || []).map((m) => Number(m.id)).filter((id) => id > 0);
+  for (const m of joined?.members || []) {
+    if (m.username) rememberUser({ id: m.id, username: m.username });
+    if (m.self_muted) V.selfMuted.add(m.id);
+    if (m.self_deafened) V.selfDeafened.add(m.id);
+    if (m.server_muted) V.serverMuted.add(m.id);
+  }
+  // Ответ join — полный состав. SSE мог прийти раньше и добавить людей, пока channelId ещё пустой.
+  setChannelMembers(channelId, [...channelMembers(channelId), ...fromHttp, ...(S.me.id ? [S.me.id] : [])]);
   if (!V.canSpeak) V.muted = true;
   applyMuteToTracks();
+  await flushQueuedMedia().catch(() => undefined);
+  await syncVoicePeers().catch(() => undefined);
   await wsSend({ type: 'vc_join', voice_channel_id: channelId, room_id: roomId });
   publishState();
   playGsSound('connect');
@@ -612,17 +824,24 @@ export async function vcJoin(channelId: number, roomId: number): Promise<boolean
 export async function vcLeave(sound = true): Promise<void> {
   const ch = V.channelId;
   if (!ch) return;
+  noteCallLog('выход из голосового канала');
   setMySpeaking(false);
+  if (C.screenSharing) void stopScreenShare(false);
   for (const uid of [...peers.keys()]) dropPeer(uid);
+  V.screenSharers.clear();
+  V.watchUid = null;
   releaseMic();
   V.channelId = null;
   V.roomId = null;
+  queuedMedia.length = 0;
+  publishVoiceProbe();
   V.speaking.clear();
   if (S.me.id) setChannelMembers(ch, channelMembers(ch).filter((id) => id !== S.me.id));
   await wsSend({ type: 'vc_leave', voice_channel_id: ch }).catch(() => undefined);
   void S.api.cloudLeaveVoiceChannel?.(ch);
   if (sound) playGsSound('hangup');
-  invalidate('voice', 'sidebar', 'main');
+  if (!channelMembers(ch).length) S.voiceStarted.delete(ch);
+  invalidate('voice', 'sidebar', 'main', 'header');
 }
 
 function publishState(): void {
@@ -668,7 +887,7 @@ export async function handleVc(msg: Record<string, any>): Promise<void> {
   if (msg.room_id && ch) S.voiceRoom.set(ch, Number(msg.room_id));
 
   if (type === 'vc_joined') {
-    const ids = Array.isArray(msg.members) ? msg.members.map((m: any) => Number(m.user_id ?? m.id)) : [];
+    const ids = Array.isArray(msg.members) ? msg.members.map((m: any) => Number(m.user_id ?? m.id)).filter((id: number) => id > 0) : [];
     for (const m of msg.members || []) {
       const uid = Number(m.user_id ?? m.id);
       if (m.self_muted) V.selfMuted.add(uid);
@@ -680,20 +899,29 @@ export async function handleVc(msg: Record<string, any>): Promise<void> {
     }
     // Пользователь в каждый момент только в одном канале — убираем его из остальных
     for (const [cid, list] of S.voiceMembers) if (cid !== ch && list.includes(from)) setChannelMembers(cid, list.filter((x) => x !== from));
-    setChannelMembers(ch, ids.length ? ids : [...channelMembers(ch), from]);
+    const prev = channelMembers(ch);
+    // Полный список сервера заменяет состав. Короткий «кто вошёл» не должен стирать тех, кто уже был.
+    const next = ids.length ? (ids.length >= prev.length ? ids : [...new Set([...prev, ...ids])]) : [...prev, from];
+    setChannelMembers(ch, next);
+    const started = Number(msg.startedAt) || 0;
+    if (next.length && started > 0) S.voiceStarted.set(ch, started);
+    else if (!next.length) S.voiceStarted.delete(ch);
     if (sameId(ch, V.channelId)) {
-      for (const uid of channelMembers(ch)) {
-        if (!sameId(uid, S.me.id) && shouldOffer(uid)) await createPeer(uid, true);
-      }
+      await syncVoicePeers();
       if (!sameId(from, S.me.id)) playGsSound('connect');
     }
-    invalidate('sidebar', 'voice', 'main', 'aside');
+    invalidate('sidebar', 'voice', 'main', 'aside', 'header');
     return;
   }
 
   if (type === 'vc_left') {
     if (ch) setChannelMembers(ch, channelMembers(ch).filter((x) => x !== from));
     else for (const [cid, list] of S.voiceMembers) setChannelMembers(cid, list.filter((x) => x !== from));
+    if (ch) {
+      const started = Number(msg.startedAt) || 0;
+      if (channelMembers(ch).length && started > 0) S.voiceStarted.set(ch, started);
+      else S.voiceStarted.delete(ch);
+    }
     V.selfMuted.delete(from);
     V.selfDeafened.delete(from);
     V.speaking.delete(from);
@@ -701,7 +929,7 @@ export async function handleVc(msg: Record<string, any>): Promise<void> {
       dropPeer(from);
       if (!sameId(from, S.me.id)) playGsSound('hangup');
     }
-    invalidate('sidebar', 'voice', 'main', 'aside');
+    invalidate('sidebar', 'voice', 'main', 'aside', 'header');
     return;
   }
 
@@ -748,7 +976,26 @@ export async function handleVc(msg: Record<string, any>): Promise<void> {
     return;
   }
 
-  if (!V.channelId || (ch && !sameId(ch, V.channelId))) return;
+  if (!V.channelId) {
+    if (queuedMedia.length > 40) queuedMedia.shift();
+    queuedMedia.push(msg);
+    return;
+  }
+  if (ch && !sameId(ch, V.channelId)) return;
+
+  if (type === 'vc_screen_start') {
+    if (!sameId(from, S.me.id)) {
+      V.screenSharers.add(from);
+      invalidate('voice', 'main');
+    }
+    return;
+  }
+  if (type === 'vc_screen_stop') {
+    V.screenSharers.delete(from);
+    detachVcScreen(from);
+    invalidate('voice', 'main');
+    return;
+  }
 
   if (type === 'vc_offer' && msg.sdp) {
     const prev = peers.get(from);
@@ -759,7 +1006,20 @@ export async function handleVc(msg: Record<string, any>): Promise<void> {
     if (!pc) return;
     const remote = asSdp(msg.sdp);
     if (!remote) return;
-    await pc.setRemoteDescription(remote);
+    // Повтор того же оффера: ответ уже есть, шлём его ещё раз, не ломая signalingState.
+    // Новый SDP при stable — пересогласование после старта или остановки стрима.
+    if (pc.currentRemoteDescription && pc.localDescription?.type === 'answer' && pc.signalingState === 'stable') {
+      if (pc.currentRemoteDescription.sdp === remote.sdp) {
+        void wsSend({ type: 'vc_answer', voice_channel_id: V.channelId, target_id: from, to_id: from, sdp: sdpJson(pc.localDescription) });
+        return;
+      }
+    }
+    try {
+      if (pc.signalingState === 'have-local-offer') await pc.setLocalDescription({ type: 'rollback' });
+      await pc.setRemoteDescription(remote);
+    } catch {
+      return;
+    }
     await flushPeerIce(from);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
@@ -839,14 +1099,24 @@ function newCallPc(peerId: number): RTCPeerConnection {
   const pc = new RTCPeerConnection(ice);
   callPc = pc;
   callIce = [];
+  callSentIce = [];
+  callLocalSdp = null;
   localStream?.getTracks().forEach((t) => pc.addTrack(t, localStream!));
+  if (screenStream) addScreenSender(pc, screenStream);
   pc.onicecandidate = (e) => {
-    if (e.candidate) void wsSend({ type: 'call_ice', to_id: peerId, target_id: peerId, candidate: iceJson(e.candidate) });
+    if (!e.candidate) return;
+    const init = iceJson(e.candidate);
+    callSentIce.push(init);
+    void wsSend({ type: 'call_ice', to_id: peerId, target_id: peerId, candidate: init });
   };
   pc.ontrack = (e) => {
     const stream = e.streams[0] || new MediaStream([e.track]);
-    void attachAudio(peerId, stream);
-    watchRemote(stream);
+    if (e.track.kind === 'video') attachRemoteScreen(stream);
+    else if (document.getElementById(`cv2-audio-${peerId}`)) playScreenAudio(peerId, stream);
+    else {
+      void attachAudio(peerId, stream);
+      watchRemote(stream);
+    }
   };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'connected') {
@@ -854,14 +1124,17 @@ function newCallPc(peerId: number): RTCPeerConnection {
       void audio?.play().catch(() => undefined);
       if (C.phase !== 'active') {
         C.phase = 'active';
-        C.startedAt = Date.now();
-        invalidate('voice', 'main', 'sidebar');
+        // Если сервер уже прислал время ответа, локальные часы его не сдвигают.
+        if (!C.startedAt) C.startedAt = Date.now();
+        invalidate('voice', 'main', 'sidebar', 'header');
       }
     }
     if (pc.connectionState === 'failed') {
+      noteCallLog('обрыв медиасоединения звонка');
       notify('Соединение со звонком потеряно', 'error');
       void callHangup();
     }
+    if (pc.connectionState === 'disconnected') noteCallLog('медиасоединение звонка прервано');
   };
   return pc;
 }
@@ -873,6 +1146,8 @@ function clearRingTimer(): void {
 
 function resetCall(sound: 'hangup' | 'reject' | null): void {
   const had = C.phase != null;
+  if (C.screenSharing) void stopScreenShare(false);
+  stopRemoteScreenView();
   clearRingTimer();
   stopCallRing();
   stopRemoteVad();
@@ -883,12 +1158,18 @@ function resetCall(sound: 'hangup' | 'reject' | null): void {
   }
   callPc = null;
   callIce = [];
+  callLocalSdp = null;
+  callSentIce = [];
+  callRetryAt = 0;
   if (C.peerId) dropAudio(C.peerId);
   if (!V.channelId) releaseMic();
   C.peerId = null;
   C.phase = null;
   C.startedAt = 0;
   C.remoteSpeaking = false;
+  if (had) noteCallLog(sound === 'reject' ? 'звонок отклонён' : 'звонок завершён');
+  V.pingMs = null;
+  V.secure = false;
   if (had && sound) playGsSound(sound);
   invalidate('voice', 'main', 'sidebar', 'header');
 }
@@ -911,6 +1192,7 @@ export async function callStart(peerId: number): Promise<void> {
   applyMuteToTracks();
   C.peerId = peerId;
   C.phase = 'outgoing';
+  resetCallLog(`исходящий звонок ${peerId}`);
   void ensureCallPeer(peerId);
   startVad();
   await wsSend({ type: 'call_ring', to_id: peerId, target_id: peerId, caller_name: S.me.username });
@@ -942,9 +1224,11 @@ export async function callAccept(): Promise<void> {
   if (V.deafened) V.deafened = false;
   applyMuteToTracks();
   C.phase = 'connecting';
+  resetCallLog(`принят звонок ${peerId}`);
   newCallPc(peerId);
   startVad();
-  await wsSend({ type: 'call_answer', to_id: peerId, target_id: peerId });
+  const answered = (await wsSend({ type: 'call_answer', to_id: peerId, target_id: peerId })) as { startedAt?: number } | null;
+  if (Number(answered?.startedAt) > 0) C.startedAt = Number(answered?.startedAt);
   invalidate('voice', 'main', 'sidebar', 'header');
 }
 
@@ -966,10 +1250,22 @@ export function callToggleMute(): void {
   invalidate('voice', 'main');
 }
 
-export async function handleCall(msg: Record<string, any>): Promise<void> {
+let callSignalChain: Promise<void> = Promise.resolve();
+
+export function handleCall(msg: Record<string, any>): Promise<void> {
+  // SSE не ждёт предыдущий сигнал: два ответа иначе одновременно пишут в одно соединение.
+  const run = callSignalChain.then(() => handleCallNow(msg), () => handleCallNow(msg));
+  callSignalChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function handleCallNow(msg: Record<string, any>): Promise<void> {
   const type = String(msg.type);
   const from = Number(msg.from_id ?? msg.user_id) || 0;
-  if (!from) return;
+  if (!from) {
+    console.info('[voice] rx', type, 'drop', 'no-from', 'sdp', Boolean(msg.sdp), 'cand', Boolean(msg.candidate));
+    return;
+  }
 
   if (type === 'call_ring') {
     if (C.phase) {
@@ -987,7 +1283,10 @@ export async function handleCall(msg: Record<string, any>): Promise<void> {
     invalidate('voice', 'main', 'sidebar', 'header');
     return;
   }
-  if (!sameId(from, C.peerId)) return;
+  if (!sameId(from, C.peerId)) {
+    console.info('[voice] rx', type, 'drop', 'peer', 'phase', C.phase || 'idle');
+    return;
+  }
 
   if (type === 'call_reject') {
     notify(msg.reason === 'busy' ? 'Пользователь сейчас в другом звонке' : msg.reason === 'blocked' ? 'Не удалось позвонить' : 'Звонок отклонён');
@@ -1002,40 +1301,53 @@ export async function handleCall(msg: Record<string, any>): Promise<void> {
     clearRingTimer();
     stopCallRing();
     C.phase = 'connecting';
+    if (Number(msg.startedAt) > 0) C.startedAt = Number(msg.startedAt);
     const pc = newCallPc(from);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await wsSend({ type: 'call_sdp_offer', to_id: from, target_id: from, sdp: sdpJson(offer) });
+    callLocalSdp = sdpJson(offer);
+    await wsSend({ type: 'call_sdp_offer', to_id: from, target_id: from, sdp: callLocalSdp });
     invalidate('voice', 'main', 'sidebar', 'header');
     return;
   }
   if (type === 'call_sdp_offer' && msg.sdp) {
     // Отвечает только окно, которое приняло вызов. Иначе второе окно шлёт свой answer и глушит разговор.
-    if (!callPc || C.phase !== 'connecting') {
+    if (!callPc || (C.phase !== 'connecting' && C.phase !== 'active')) {
       if (C.phase === 'incoming') resetCall(null);
       return;
     }
     const desc = asSdp(msg.sdp);
     if (!desc) return;
+    if (callPc.remoteDescription && callLocalSdp?.type === 'answer' && callPc.currentRemoteDescription?.sdp === desc.sdp) {
+      await wsSend({ type: 'call_sdp_answer', to_id: from, target_id: from, sdp: callLocalSdp });
+      return;
+    }
     try {
+      if (callPc.signalingState === 'have-local-offer') await callPc.setLocalDescription({ type: 'rollback' });
       await callPc.setRemoteDescription(desc);
       for (const c of callIce.splice(0)) await callPc.addIceCandidate(c).catch(() => undefined);
       const answer = await callPc.createAnswer();
       await callPc.setLocalDescription(answer);
-      await wsSend({ type: 'call_sdp_answer', to_id: from, target_id: from, sdp: sdpJson(answer) });
+      callLocalSdp = sdpJson(answer);
+      await wsSend({ type: 'call_sdp_answer', to_id: from, target_id: from, sdp: callLocalSdp });
     } catch (e) {
       notify('Не удалось ответить на звонок: ' + errText(e), 'error');
+      noteCallLog('ошибка ответа на звонок');
     }
     return;
   }
   if (type === 'call_sdp_answer' && msg.sdp && callPc) {
     const desc = asSdp(msg.sdp);
     if (!desc) return;
+    // Повтор того же ответа: соединение уже stable, второй setRemoteDescription ломает звонок.
+    if (callPc.signalingState === 'stable' && callPc.currentRemoteDescription) return;
+    if (callPc.signalingState !== 'have-local-offer') return;
     try {
       await callPc.setRemoteDescription(desc);
       for (const c of callIce.splice(0)) await callPc.addIceCandidate(c).catch(() => undefined);
     } catch (e) {
       notify('Не удалось соединить звонок: ' + errText(e), 'error');
+      noteCallLog('ошибка установки звонка');
     }
     return;
   }
@@ -1048,10 +1360,351 @@ export async function handleCall(msg: Record<string, any>): Promise<void> {
     }
     await callPc.addIceCandidate(iceCand).catch(() => undefined);
   }
+
+  if (type === 'call_screen_start') {
+    if (sameId(from, C.peerId)) expectVideo = 'screen';
+    return;
+  }
+  if (type === 'call_screen_stop') {
+    if (sameId(from, C.peerId)) stopRemoteScreenView();
+    invalidate('voice', 'main');
+    return;
+  }
 }
 
 /** Выход из всего голосового при логауте/закрытии. */
 export async function rtcShutdown(): Promise<void> {
   if (C.phase) await callHangup();
   if (V.channelId) await vcLeave(false);
+}
+
+// ===== Демонстрация экрана =====
+
+let screenStream: MediaStream | null = null;
+let remoteScreenStream: MediaStream | null = null;
+let expectVideo: 'screen' | 'camera' | null = null;
+const vcScreenStreams = new Map<number, MediaStream>();
+const screenAudioEls = new Map<number, HTMLAudioElement>();
+const renegotiateQueue = new WeakMap<RTCPeerConnection, Promise<void>>();
+
+function addScreenSender(pc: RTCPeerConnection, stream: MediaStream): void {
+  const track = stream.getVideoTracks()[0];
+  if (track && !pc.getSenders().some((s) => s.track === track)) {
+    const sender = pc.addTrack(track, stream);
+    preferScreenCodec(pc, sender);
+    void tuneVideoSender(sender);
+  }
+  for (const audio of stream.getAudioTracks()) {
+    if (!pc.getSenders().some((s) => s.track === audio)) pc.addTrack(audio, stream);
+  }
+}
+
+function dropSenders(pc: RTCPeerConnection, stream: MediaStream | null): void {
+  if (!stream) return;
+  const ids = new Set(stream.getTracks().map((t) => t.id));
+  for (const sender of [...pc.getSenders()]) {
+    if (sender.track && ids.has(sender.track.id)) {
+      try {
+        pc.removeTrack(sender);
+      } catch {
+        /* уже снят */
+      }
+    }
+  }
+}
+
+function writeScreenEncoding(params: RTCRtpSendParameters, track?: MediaStreamTrack | null): void {
+  if (!params.encodings?.length) params.encodings = [{}];
+  const enc = params.encodings[0]!;
+  enc.maxBitrate = Math.round(currentScreenMbps() * 1_000_000);
+  enc.maxFramerate = currentScreenFps();
+  const box = screenCaptureBox();
+  const height = track?.getSettings().height || 0;
+  // Масштаб сразу режет уже снятый кадр, даже если захват ещё не успел сменить размер.
+  enc.scaleResolutionDownBy = box && height > box.height ? Math.max(1, height / box.height) : 1;
+  enc.priority = 'high';
+  enc.networkPriority = 'high';
+  // Разрешение держим: иначе кодировщик сначала превращает текст в мыло.
+  params.degradationPreference = 'maintain-resolution';
+  if (track) track.contentHint = 'detail';
+}
+
+function preferScreenCodec(pc: RTCPeerConnection, sender: RTCRtpSender): void {
+  const transceiver = pc.getTransceivers().find((item) => item.sender === sender);
+  const caps = RTCRtpSender.getCapabilities?.('video');
+  if (!transceiver || !caps?.codecs.length) return;
+  const rank = (mime: string) => (/h264/i.test(mime) ? 0 : /vp9/i.test(mime) ? 1 : /vp8/i.test(mime) ? 2 : 3);
+  const codecs = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+  try {
+    transceiver.setCodecPreferences(codecs);
+  } catch {
+    /* часть сборок не даёт менять порядок кодеков */
+  }
+}
+
+async function tuneVideoSender(sender: RTCRtpSender): Promise<void> {
+  try {
+    const params = sender.getParameters();
+    writeScreenEncoding(params, sender.track);
+    await sender.setParameters(params);
+  } catch {
+    // Параметры появляются после первого кадра — повторяем один раз.
+    window.setTimeout(() => {
+      try {
+        const params = sender.getParameters();
+        writeScreenEncoding(params, sender.track);
+        void sender.setParameters(params);
+      } catch {
+        /* отправитель уже снят */
+      }
+    }, 120);
+  }
+}
+
+function screenSenders(): RTCRtpSender[] {
+  const track = screenStream?.getVideoTracks()[0];
+  if (!track) return [];
+  const out: RTCRtpSender[] = [];
+  if (callPc) out.push(...callPc.getSenders().filter((sender) => sender.track === track));
+  for (const pc of peers.values()) out.push(...pc.getSenders().filter((sender) => sender.track === track));
+  return out;
+}
+
+export async function retuneLiveScreen(): Promise<void> {
+  clampScreenSettings();
+  await retuneLiveCapture();
+  await Promise.all(screenSenders().map((sender) => tuneVideoSender(sender)));
+}
+
+function renegotiate(pc: RTCPeerConnection, send: (sdp: RTCSessionDescriptionInit) => Promise<unknown> | void): Promise<void> {
+  const prev = renegotiateQueue.get(pc) || Promise.resolve();
+  const job = prev.catch(() => undefined).then(async () => {
+    if (pc.connectionState === 'closed' || pc.signalingState === 'closed') return;
+    for (let i = 0; i < 30 && pc.signalingState !== 'stable'; i += 1) {
+      await new Promise((r) => window.setTimeout(r, 40));
+    }
+    if (pc.signalingState !== 'stable') return;
+    const offer = await pc.createOffer();
+    if (pc.signalingState !== 'stable') return;
+    await pc.setLocalDescription(offer);
+    const local = pc.localDescription;
+    if (local) await send(sdpJson(local));
+  });
+  renegotiateQueue.set(pc, job);
+  return job;
+}
+
+function playScreenAudio(uid: number, stream: MediaStream): void {
+  if (!stream.getAudioTracks().length) return;
+  let el = screenAudioEls.get(uid);
+  if (!el) {
+    el = document.createElement('audio');
+    el.autoplay = true;
+    audioRoot().appendChild(el);
+    screenAudioEls.set(uid, el);
+  }
+  el.srcObject = stream;
+  el.muted = V.deafened;
+  void el.play().catch(() => undefined);
+}
+
+function stopScreenAudio(uid: number): void {
+  const el = screenAudioEls.get(uid);
+  if (!el) return;
+  el.srcObject = null;
+  el.remove();
+  screenAudioEls.delete(uid);
+}
+
+function attachVcRemoteScreen(uid: number, stream: MediaStream): void {
+  vcScreenStreams.set(uid, stream);
+  V.screenSharers.add(uid);
+  playScreenAudio(uid, stream);
+  stream.getVideoTracks().forEach((track) => {
+    track.onended = () => {
+      detachVcScreen(uid);
+      invalidate('voice', 'main');
+    };
+  });
+  invalidate('voice', 'main');
+}
+
+function detachVcScreen(uid: number): void {
+  vcScreenStreams.delete(uid);
+  V.screenSharers.delete(uid);
+  const video = document.getElementById(`cv2-vc-screen-${uid}`) as HTMLVideoElement | null;
+  if (video) video.srcObject = null;
+  stopScreenAudio(uid);
+}
+
+function attachRemoteScreen(stream: MediaStream): void {
+  remoteScreenStream = stream;
+  C.remoteScreenSharing = true;
+  expectVideo = null;
+  if (C.peerId) playScreenAudio(C.peerId, stream);
+  stream.getVideoTracks().forEach((track) => {
+    track.onended = () => {
+      stopRemoteScreenView();
+      invalidate('voice', 'main');
+    };
+  });
+  invalidate('voice', 'main');
+}
+
+function stopRemoteScreenView(): void {
+  remoteScreenStream = null;
+  C.remoteScreenSharing = false;
+  if (C.peerId) stopScreenAudio(C.peerId);
+}
+
+function holdRemoteFrame(video: HTMLVideoElement): void {
+  const hint = video as HTMLVideoElement & { playoutDelayHint?: number };
+  if (hint.playoutDelayHint !== 0.04) hint.playoutDelayHint = 0.04;
+}
+
+function bindScreenThumbs(uid: number, stream: MediaStream): void {
+  document.querySelectorAll(`[data-screen-thumb="${uid}"]`).forEach((node) => {
+    const el = node as HTMLVideoElement;
+    if (el.srcObject === stream) return;
+    el.muted = true;
+    el.srcObject = stream;
+    void el.play().catch(() => undefined);
+  });
+}
+
+function remoteQualityLabel(video: HTMLVideoElement | null): string {
+  const height = video?.videoHeight || 0;
+  if (height <= 0) return '';
+  return height >= 2000 ? '4K' : height >= 1400 ? '1440p' : height >= 1000 ? '1080p' : height >= 700 ? '720p' : `${height}p`;
+}
+
+function paintLiveQuality(uid: number, text: string): void {
+  if (!text) return;
+  document.querySelectorAll(`[data-screen-live="${uid}"] span`).forEach((node) => {
+    if (node.textContent !== text) node.textContent = text;
+  });
+}
+
+function stopLocalPreview(): void {
+  const video = document.getElementById('cv2-screen-preview') as HTMLVideoElement | null;
+  if (video) video.srcObject = null;
+}
+
+function bindLocalPreview(stream: MediaStream): void {
+  const video = document.getElementById('cv2-screen-preview') as HTMLVideoElement | null;
+  if (!video || video.srcObject === stream) return;
+  video.muted = true;
+  video.srcObject = stream;
+  void video.play().catch(() => undefined);
+}
+
+export function bindScreenPreviews(): void {
+  if (screenStream) bindLocalPreview(screenStream);
+  if (screenStream && S.me.id != null) {
+    paintLiveQuality(S.me.id, streamQualityLabel());
+  }
+  const callRemote = document.getElementById('cv2-screen-view') as HTMLVideoElement | null;
+  if (callRemote && remoteScreenStream && callRemote.srcObject !== remoteScreenStream) {
+    callRemote.muted = true;
+    callRemote.srcObject = remoteScreenStream;
+    holdRemoteFrame(callRemote);
+    void callRemote.play().catch(() => undefined);
+  }
+  if (callRemote && C.peerId != null) paintLiveQuality(C.peerId, remoteQualityLabel(callRemote));
+  for (const [uid, stream] of vcScreenStreams) {
+    const el = document.getElementById(`cv2-vc-screen-${uid}`) as HTMLVideoElement | null;
+    if (el && el.srcObject !== stream) {
+      el.muted = true;
+      el.srcObject = stream;
+      holdRemoteFrame(el);
+      void el.play().catch(() => undefined);
+    }
+    bindScreenThumbs(uid, stream);
+    paintLiveQuality(uid, remoteQualityLabel(el));
+  }
+}
+
+async function signalVoiceMembers(type: string): Promise<void> {
+  if (!V.channelId) return;
+  const ch = V.channelId;
+  const targets = channelMembers(ch).filter((id) => !sameId(id, S.me.id));
+  await Promise.all(targets.map((uid) => wsSend({ type, voice_channel_id: ch, target_id: uid, to_id: uid }).catch(() => undefined)));
+}
+
+async function publishScreen(start: boolean): Promise<void> {
+  if (callPc && C.peerId && C.phase === 'active') {
+    const peer = C.peerId;
+    if (start && screenStream) addScreenSender(callPc, screenStream);
+    await renegotiate(callPc, (sdp) => wsSend({ type: 'call_sdp_offer', renegotiate: true, to_id: peer, target_id: peer, sdp }));
+    await wsSend({ type: start ? 'call_screen_start' : 'call_screen_stop', to_id: peer, target_id: peer });
+  }
+  if (V.channelId) {
+    const ch = V.channelId;
+    for (const [uid, pc] of peers) {
+      if (start && screenStream) addScreenSender(pc, screenStream);
+      await renegotiate(pc, (sdp) => wsSend({ type: 'vc_offer', voice_channel_id: ch, target_id: uid, to_id: uid, sdp }));
+    }
+    await signalVoiceMembers(start ? 'vc_screen_start' : 'vc_screen_stop');
+  }
+}
+
+export async function startScreenShare(): Promise<void> {
+  const inCall = C.phase === 'active' && Boolean(C.peerId && callPc);
+  const inVc = Boolean(V.channelId);
+  if (!inCall && !inVc) {
+    notify('Демонстрация доступна в звонке или голосовом канале', 'error');
+    return;
+  }
+  if (C.screenSharing) return;
+  if (S.me.id != null) await ensureUserSocial(S.me.id, true).catch(() => null);
+  await rememberSelfScreenSource();
+  clampScreenSettings();
+  let pick: Awaited<ReturnType<typeof chooseScreenSource>> = null;
+  try {
+    pick = await chooseScreenSource();
+  } catch (e) {
+    notify('Не удалось открыть выбор экрана: ' + errText(e), 'error');
+    return;
+  }
+  if (!pick) return;
+  try {
+    screenStream = await capturePicked(pick);
+  } catch (e) {
+    const msg = errText(e);
+    if (!/notallowed|permission denied|abort/i.test(msg)) notify('Не удалось начать демонстрацию: ' + msg, 'error');
+    return;
+  }
+  C.screenSharing = true;
+  V.watchSelfDismissed = false;
+  const track = screenStream.getVideoTracks()[0];
+  if (track) track.onended = () => void stopScreenShare();
+  await publishScreen(true);
+  invalidate('voice', 'main', 'sidebar');
+}
+
+export async function stopScreenShare(publish = true): Promise<void> {
+  if (!C.screenSharing && !screenStream) return;
+  const stream = screenStream;
+  if (callPc) dropSenders(callPc, stream);
+  for (const pc of peers.values()) dropSenders(pc, stream);
+  stream?.getTracks().forEach((t) => t.stop());
+  screenStream = null;
+  C.screenSharing = false;
+  stopLocalPreview();
+  stopNativeCapture();
+  if (publish) await publishScreen(false);
+  invalidate('voice', 'main', 'sidebar');
+}
+
+export function watchScreen(uid: number | null): void {
+  if (uid != null && S.me.id != null && sameId(uid, S.me.id)) V.watchSelfDismissed = false;
+  else if (uid == null && C.screenSharing) V.watchSelfDismissed = true;
+  V.watchUid = uid;
+  invalidate('voice', 'main');
+}
+
+export function screenStreamOf(uid: number): MediaStream | null {
+  if (S.me.id != null && sameId(uid, S.me.id)) return screenStream;
+  if (C.peerId != null && sameId(uid, C.peerId) && remoteScreenStream) return remoteScreenStream;
+  return vcScreenStreams.get(uid) || null;
 }

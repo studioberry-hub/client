@@ -4,6 +4,8 @@
 
 export type IpcResult<T = unknown> = { ok?: boolean; data?: T; error?: string; status?: number } & Record<string, unknown>;
 
+export type PresenceStatus = 'online' | 'busy' | 'dnd' | 'offline';
+
 export type UserLite = {
   id: number;
   username: string;
@@ -11,6 +13,10 @@ export type UserLite = {
   avatar_color?: string | null;
   /** Системный бот: всегда в сети, в интерфейсе с бейджем «Бот» */
   bot?: boolean;
+  /** Ручной статус сети: online, busy (Спит), dnd, offline (Невидимый) */
+  presenceStatus?: PresenceStatus | null;
+  verified?: boolean;
+  staff?: boolean;
 };
 
 export type VoicePresence = {
@@ -63,6 +69,8 @@ export type Message = {
   text: string;
   created_at: string;
   edited_at?: string | null;
+  /** Сервер стёр текст: в ленте остаётся пометка, а не пустая строка. */
+  deleted?: boolean;
   attachment_url?: string | null;
   attachment_name?: string | null;
   attachment_size?: number | null;
@@ -78,6 +86,8 @@ export type Message = {
     text?: string;
     sender_avatar_url?: string | null;
     sender_avatar_color?: string | null;
+    deleted?: boolean;
+    created_at?: string | null;
   } | null;
   reactions?: Reaction[];
   is_pinned?: boolean;
@@ -90,6 +100,10 @@ export type Message = {
   /** Локальное сообщение до эха сервера */
   pending?: boolean;
   failed?: boolean;
+  /** POST уже принят сервером: таймер не имеет права пометить строку ошибкой */
+  accepted?: boolean;
+  /** Временная строка, пока её не заменило эхо */
+  local?: boolean;
 };
 
 export type RoomMemberLite = { user_id: number; username: string; is_online?: boolean };
@@ -159,6 +173,9 @@ export type VoiceChannel = {
   user_limit?: number;
   bitrate?: number;
   member_ids?: number[];
+  /** Время старта текущего созвона канала, миллисекунды сервера. */
+  started_at?: number | null;
+  members?: { user_id?: number; id?: number }[];
   overwrites?: ChannelOverwrite[];
   /** Системный голосовой канал сервера: перенос разрешён, удаление нет. */
   is_default?: boolean;
@@ -274,7 +291,9 @@ export type View =
   | { kind: 'invites' }
   | { kind: 'dm'; peerId: number }
   | { kind: 'group'; roomId: number }
-  | { kind: 'server'; roomId: number; channelId: number | null; voiceId: number | null };
+  | { kind: 'server'; roomId: number; channelId: number | null; voiceId: number | null }
+  | { kind: 'travel' }
+  | { kind: 'prime' };
 
 /** Ключ беседы для кэша сообщений: dm:<peer> | ch:<channelId> */
 export type ConvKey = string;
@@ -364,6 +383,7 @@ export type ChatsApi = {
   chatOpenWindow?: (target: { kind: 'dm' | 'server' | 'group'; id: number; channelId?: number; title?: string; avatar?: string | null; color?: string | null }) => Promise<unknown>;
   cloudGetInvite?: Fn<[string]>;
   cloudJoinInvite?: Fn<[string]>;
+  cloudJoinPublic?: Fn<[string]>;
   cloudAckChannel?: Fn<[number, number, number?]>;
   cloudAckDm?: Fn<[number, number?]>;
   cloudDmHistory?: Fn<[number, number?, number?]>;
@@ -389,9 +409,11 @@ export type ChatsApi = {
   cloudGroupAdd?: Fn<[number, number[]]>;
   cloudGroupRemove?: Fn<[number, number]>;
   cloudGroupRename?: Fn<[number, string]>;
+  cloudGroupTransfer?: Fn<[number, number]>;
   cloudGameLookup?: Fn<[string]>;
   cloudDmPins?: Fn<[number]>;
   cloudDmSearch?: Fn<[number, string]>;
+  cloudSetPresence?: Fn<[string]>;
   openExternal?: (url: string) => unknown;
   openUserProfile?: (userId: number) => void;
 };

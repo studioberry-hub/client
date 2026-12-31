@@ -13,6 +13,7 @@ export type LiveWorld = {
   build: string;
   version: string;
   sessionId: string;
+  shareId: string;
 };
 
 const byUser = new Map<number, LiveWorld>();
@@ -51,6 +52,7 @@ function fromActivity(userId: number, siteId: string, username: string, activity
     build: String(activity.build || activity.buildName || '').trim(),
     version: String(activity.version || activity.gameVersion || '').trim(),
     sessionId: sessionId || '',
+    shareId: String(activity.shareId || '').trim(),
   };
 }
 
@@ -67,6 +69,7 @@ export function noteActivity(
   if (!row) return;
   const prev = byUser.get(userId);
   if (prev?.sessionId && !row.sessionId) row.sessionId = prev.sessionId;
+  if (prev?.shareId && !row.shareId) row.shareId = prev.shareId;
   if (prev?.username && prev.username !== 'user' && (row.username === 'Игрок' || row.username === 'user')) {
     row.username = prev.username;
   }
@@ -78,7 +81,8 @@ export function noteActivity(
     prev.serverHost === row.serverHost &&
     prev.serverName === row.serverName &&
     prev.username === row.username &&
-    prev.sessionId === row.sessionId
+    prev.sessionId === row.sessionId &&
+    prev.shareId === row.shareId
   ) {
     return;
   }

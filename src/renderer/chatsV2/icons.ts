@@ -19,6 +19,10 @@ export const IMG = {
   forward: (z = 16) => img('forward', z),
   more: (z = 16) => img('moreOptions', z),
   newServer: (z = 20) => img('NewServer', z),
+  // Иконки кнопок рейла: присоединиться, создать сервер, путешествие.
+  joinServer: (z = 20) => img('join-server', z),
+  createServer: (z = 20) => img('new-server', z),
+  exploreServers: (z = 20) => img('explore-servers', z),
   pin: (z = 16) => img('pin', z),
   reply: (z = 16) => img('reply', z),
   report: (z = 16) => img('report', z),
@@ -28,6 +32,7 @@ export const IMG = {
   copyid: (z = 16) => img('copyid', z),
   topic: (z = 18) => img('topic', z),
   voice: (z = 18) => img('voice', z),
+  voiceChat: (z = 14) => assetMask('chat', z),
   news: (z = 18) => img('news', z),
   rules: (z = 18) => img('rules', z),
   settings14: (z = 14) => img('settings14', z),
@@ -96,6 +101,10 @@ export const VCI = {
   hangup: (z = 16) => vimg('chats/voiceBar/call_end', z),
   gear: (z = 16) => vimg('chats/groupControls/settings', z),
   selector: (z = 8) => vimg('selectorList', z),
+  screen: (z = 16) =>
+    `<img class="cv2-img" src="../../assets/newStream/StreamStart.svg" width="${z}" height="${z}" alt="" draggable="false">`,
+  screenOff: (z = 16) =>
+    `<img class="cv2-img" src="../../assets/newStream/StreamStop.svg" width="${z}" height="${z}" alt="" draggable="false">`,
 };
 
 // ===== Inline-SVG =====
@@ -181,6 +190,7 @@ export const IC = {
   gear: (z = 18) =>
     s('<path d="M10.3 2.5h3.4l.5 2.5 1.7.9 2.4-.9 1.7 3-1.9 1.6v2l1.9 1.6-1.7 3-2.4-.9-1.7.9-.5 2.5h-3.4l-.5-2.5-1.7-.9-2.4.9-1.7-3 1.9-1.6v-2L3.6 8l1.7-3 2.4.9 1.7-.9.9-2.5Z" fill="currentColor"/><circle cx="12" cy="11.9" r="3" fill="var(--cv2-ico-cut, #191919)"/>', z),
   close: (z = 16) => s('<path d="M6 6l12 12M18 6 6 18" ' + st + ' stroke-width="2.4"/>', z),
+  expand: (z = 16) => s('<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M20 15v5h-5" ' + st + '/>', z),
   check: (z = 16) => s('<path d="m5 12.5 4.5 4.5L19 7.5" ' + st + ' stroke-width="2.6"/>', z),
   chevronDown: (z = 14) => s('<path d="m6 9 6 6 6-6" ' + st + ' stroke-width="2.4"/>', z),
   chevronRight: (z = 14) => s('<path d="m9 6 6 6-6 6" ' + st + ' stroke-width="2.4"/>', z),
@@ -208,4 +218,6 @@ export const IC = {
     s('<path d="M2.2 3.2 15.8 14.8M7.2 7.4A2.4 2.4 0 0 0 10.6 11M3.4 6.2C2.2 7.2 1.2 9 1.2 9S4.2 14.5 9 14.5c1.1 0 2.1-.3 3-.8M6.2 4.2C7 3.8 8 3.5 9 3.5 13.8 3.5 16.8 9 16.8 9c-.4.7-1 1.5-1.7 2.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>', z, 18),
   signal: (z = 16) => s('<path d="M4 20v-3M9 20v-7M14 20V9M19 20V4" ' + st + ' stroke-width="2.6"/>', z),
   folderPlus: (z = 16) => s('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" ' + st + '/><path d="M12 10.5v5M9.5 13h5" ' + st + '/>', z),
+  tag: (z = 18) =>
+    s('<path d="M3.2 11.1 11 3.3h8.2V11L11.4 18.8 3.2 11.1Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="15.4" cy="7.6" r="1.2" fill="currentColor"/>', z, 18),
 };

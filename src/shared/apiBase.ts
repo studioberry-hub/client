@@ -12,11 +12,18 @@ export const API_EDGE_MSK = DEFAULT_API_BASE;
 export const API_EDGE_EU = 'https://eu.uprojects.site/client';
 
 let apiBase = DEFAULT_API_BASE;
+let edgeLocked = false;
 
 const API_EDGES = [API_EDGE_MSK, API_EDGE_EU];
 
+/** Страна уже выбрала вход: второй край не подмешиваем. */
+export function lockApiEdge(): void {
+  edgeLocked = true;
+}
+
 /** Второй вход того же сайта. Для локальной отладки запасного адреса нет. */
 export function otherApiBase(base = apiBase): string | null {
+  if (edgeLocked) return null;
   const current = String(base || '').trim().replace(/\/+$/, '');
   if (!API_EDGES.includes(current)) return null;
   return API_EDGES.find((item) => item !== current) || null;
@@ -245,6 +252,30 @@ const RETRY_STATUSES = new Set([502, 503, 504]);
 const HEDGE_MS = 1600;
 let transportInstalled = false;
 let adoptHook: (base: string) => void = (base) => setApiBase(base);
+// Сброс закэшированного IP. Выставляет main: после смены адреса Chromium
+// держит старый резолв, и fetch падает с «fetch failed», пока процесс жив.
+let recoverNetwork: () => Promise<void> = async () => {};
+let recoveryInflight: Promise<void> | null = null;
+
+export function setNetworkRecovery(fn: () => Promise<void>): void {
+  recoverNetwork = fn;
+}
+
+async function recoverNetworkOnce(): Promise<void> {
+  if (recoveryInflight) {
+    await recoveryInflight;
+    return;
+  }
+  const job = recoverNetwork().catch(() => undefined);
+  recoveryInflight = job;
+  try {
+    await job;
+  } finally {
+    setTimeout(() => {
+      if (recoveryInflight === job) recoveryInflight = null;
+    }, 2500);
+  }
+}
 
 function requestUrl(input: RequestInfo | URL): string {
   if (typeof input === 'string') return input;
@@ -290,7 +321,20 @@ export function installApiTransport(hook?: (base: string) => void): void {
     const method = requestMethod(input, init);
     const current = getApiBase();
     const alternate = method === 'GET' || method === 'HEAD' ? otherApiBase(current) : null;
-    if (!alternate || !url.startsWith(`${current}/`)) return native(input, init);
+    // Край уже выбран или это чужой хост: один обрыв соединения не показываем сразу.
+    // Повтор после сброса кэша забирает тот же адрес, который в первый раз не успел открыться.
+    if (!alternate || !url.startsWith(`${current}/`)) {
+      try {
+        return await native(input, init);
+      } catch (err) {
+        const ownApi = url.startsWith('https://uprojects.site/') || url.startsWith('https://eu.uprojects.site/');
+        if (!ownApi || init?.signal?.aborted) throw err;
+        await recoverNetworkOnce();
+        // Сразу повторно стучаться некуда: обрыв рукопожатия ещё не отпустил сокет.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return native(input, init);
+      }
+    }
 
     const primaryCtl = new AbortController();
     const altCtl = new AbortController();
@@ -299,10 +343,66 @@ export function installApiTransport(hook?: (base: string) => void): void {
     const altUrl = `${alternate}${url.slice(current.length)}`;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let altStarted = false;
 
     return await new Promise<Response>((resolve, reject) => {
       let failures = 0;
       let fallback: Response | null = null;
+      let recovering = false;
+      // Обрыв или 502/503/504 — второй вход сразу. Таймер остаётся только
+      // для случая, когда первый край просто молчит.
+      const startAlt = () => {
+        if (settled || altStarted || altCtl.signal.aborted) return;
+        altStarted = true;
+        clearTimeout(timer);
+        void native(altUrl, { ...init, signal: altCtl.signal }).then(
+          (res) => win(res, primaryCtl),
+          fail,
+        );
+      };
+      const giveUp = (err: unknown) => {
+        if (settled) return;
+        if (recovering) {
+          settled = true;
+          clearTimeout(timer);
+          if (fallback) resolve(fallback);
+          else reject(err);
+          return;
+        }
+        recovering = true;
+        void (async () => {
+          try {
+            await recoverNetworkOnce();
+          } catch {
+            /* сброс кэша не обязателен */
+          }
+          if (settled || init?.signal?.aborted) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+            return;
+          }
+          try {
+            // Повтор без наших сигналов: старый контроллер уже мог быть отменён.
+            const res = await native(input, init?.signal ? { ...init, signal: init.signal } : { ...init });
+            if (settled) {
+              void res.body?.cancel();
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            resolve(res);
+          } catch (err2) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (fallback) resolve(fallback);
+            else reject(err2);
+          }
+        })();
+      };
       const fail = (err: unknown) => {
         if (settled) return;
         if (init?.signal?.aborted) {
@@ -311,13 +411,16 @@ export function installApiTransport(hook?: (base: string) => void): void {
           reject(err);
           return;
         }
-        if (err instanceof Response) fallback = err;
+        if (err instanceof Response) {
+          fallback = err;
+          if (RETRY_STATUSES.has(err.status)) startAlt();
+        } else {
+          startAlt();
+        }
         failures += 1;
-        if (failures < 2) return;
-        settled = true;
-        clearTimeout(timer);
-        if (fallback) resolve(fallback);
-        else reject(err);
+        // Второй запрос ещё в пути — ждём его. Если он не стартовал, не зависаем.
+        if (failures < 2 && altStarted) return;
+        giveUp(err);
       };
       const win = (res: Response, loser: AbortController) => {
         if (settled) {
@@ -337,13 +440,7 @@ export function installApiTransport(hook?: (base: string) => void): void {
         (res) => win(res, altCtl),
         fail,
       );
-      timer = setTimeout(() => {
-        if (settled || altCtl.signal.aborted) return;
-        void native(altUrl, { ...init, signal: altCtl.signal }).then(
-          (res) => win(res, primaryCtl),
-          fail,
-        );
-      }, HEDGE_MS);
+      timer = setTimeout(startAlt, HEDGE_MS);
     });
   }) as typeof fetch;
 }

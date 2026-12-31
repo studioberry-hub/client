@@ -206,10 +206,8 @@ function buildPartVoxels(
         const [mx, my, mz] = uvToModXYZ(dims, face, fu, fv);
         const [x, y, z] = modToThreeCenter(mx, my, mz, w, h, d);
 
-        // Слегка увеличиваем воксель (1.002), чтобы они накладывались друг на друга.
-        // Это полностью устраняет прозрачные швы (rasterization gaps) на Linux,
-        // где драйвер может терять пиксели на стыке идеально прилегающих полигонов.
-        const geo = new BoxGeometry(1.002, 1.002, 1.002);
+        // Перекрытие закрывает швы второго слоя: после масштаба оболочки 1.002 уже не хватает.
+        const geo = new BoxGeometry(1.04, 1.04, 1.04);
         geo.translate(x, y, z);
         paintBoxUvToTexel(geo, tu, tv);
         geos.push(geo);

@@ -429,6 +429,9 @@ function bindUiSfx(): void {
         play(now ? 'expand' : 'collapse');
         continue;
       }
+      // В настройках смена class/hidden идёт пачками и не должна гонять звуковой слой.
+      if (rec.attributeName !== 'aria-expanded' && rec.target.id !== 'modal-settings' && rec.target.closest('#modal-settings')) continue;
+      if (rec.attributeName !== 'aria-expanded' && !isLayer(rec.target)) continue;
       syncLayer(rec.target, rec.attributeName === 'class' ? rec.oldValue : null);
     }
   });

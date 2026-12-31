@@ -1,7 +1,13 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="ru">
 
 <head>
+  <script>
+    // Класс ставится до CSS: иначе macOS оставляет кнопки Windows и старые отступы.
+    if (navigator.platform === 'MacIntel' || /Mac OS X/.test(navigator.userAgent)) {
+      document.documentElement.classList.add('platform-darwin');
+    }
+  </script>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <!-- unsafe-eval нужен распознаванию речи: его сборка запускает свой код через eval. -->
@@ -21,17 +27,15 @@
   <link rel="stylesheet" href="account-stage.css">
   <link rel="stylesheet" href="bug-auth.css">
   <link rel="stylesheet" href="uagent.css">
+  <link rel="stylesheet" href="project-cream.css">
 </head>
 
 <body>
+  <div id="ny-snow" class="ny-snow" aria-hidden="true">
+    <div class="ny-flake-field ny-flake-field--a"></div>
+    <div class="ny-flake-field ny-flake-field--b"></div>
+  </div>
   <div id="app" class="app">
-    <!-- Splash Screen -->
-    <div id="splash">
-      <div id="splash-content">
-        <img src="../../assets/SplashTitleStartup.svg" alt="Undefined Client" style="width:420px;height:auto;">
-        <div id="splash-loader"></div>
-      </div>
-    </div>
     <!-- TitleBar -->
     <div id="titlebar">
       <div id="titlebar-title">
@@ -49,7 +53,7 @@
       <span id="tb-agent-tg" class="tb-agent-tg" hidden data-i18n="ai.tg.titlebar">Агент получил запрос из Telegram</span>
       <div id="titlebar-controls">
         <div class="tb-tasks" id="tb-tasks">
-          <button type="button" class="tb-tasks-btn" id="tb-tasks-btn" title="Задачи" data-i18n-title="tasks.open" aria-haspopup="true" aria-expanded="false">
+          <button type="button" class="tb-tasks-btn" id="tb-tasks-btn" title="Центр задач" data-i18n-title="tasks.center" aria-haspopup="dialog" aria-expanded="false">
             <img class="tb-tasks-ico" src="../../assets/icons/tasks.svg" alt="" width="12" height="12" />
             <span class="tb-tasks-badge" id="tb-tasks-badge" hidden>0</span>
             <span class="tb-tasks-bar" id="tb-tasks-bar" hidden>
@@ -57,14 +61,16 @@
               <span class="tb-tasks-bar__fill" id="tb-tasks-bar-fill"></span>
             </span>
           </button>
-          <div class="tb-tasks-menu" id="tb-tasks-menu" role="menu">
+          <div class="tb-tasks-menu" id="tb-tasks-menu" role="dialog" aria-label="Центр задач">
             <div class="tb-tasks-head">
-              <span data-i18n="tasks.title">Задачи</span>
+              <span data-i18n="tasks.center">Центр задач</span>
               <button type="button" id="tb-tasks-clear" class="tb-tasks-clear" data-i18n="tasks.clear">Очистить</button>
             </div>
             <div id="tb-tasks-list">
               <div class="tb-tasks-empty" data-i18n="tasks.empty">Нет активных задач</div>
             </div>
+            <button type="button" id="tb-tasks-net" class="tb-tasks-net" data-i18n="tasks.checkNet">Проверить соединение</button>
+            <div id="tb-tasks-net-out" class="tb-tasks-net-out" hidden></div>
           </div>
         </div>
         <div class="tb-btn" id="btn-menu" title="" data-i18n-title="titlebar.menu">
@@ -120,39 +126,39 @@
             <span class="sidebar-collapse__label" data-i18n="sidebar.collapse">Свернуть</span>
           </button>
           <div class="tab-btn active" data-tab="home">
-            <span class="tab-btn-icon" data-icon="home" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.home">???????</div>
+            <span class="tab-btn-icon" data-icon="home" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M0 9.3472C0 8.49028 0.366443 7.67427 1.00691 7.10497L8.25259 0.664364C8.73405 0.236399 9.35583 0 10 0C10.6442 0 11.2659 0.236399 11.7474 0.664364L18.9931 7.10497C19.6336 7.67427 20 8.49028 20 9.3472V17C20 18.6569 18.6569 20 17 20H14C13.4477 20 13 19.5523 13 19V14C13 13.4477 12.5523 13 12 13H8C7.44772 13 7 13.4477 7 14V19C7 19.5523 6.55228 20 6 20H3C1.34315 20 0 18.6569 0 17V9.3472Z" fill="currentColor"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.home">Главная</div>
           </div>
           <div class="tab-btn" data-tab="news">
-            <span class="tab-btn-icon" data-icon="news" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.news">???????</div>
+            <span class="tab-btn-icon" data-icon="news" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><rect y="5" width="20" height="10" rx="3" fill="currentColor"/><path d="M2 0.75C2 0.335786 2.33579 0 2.75 0H17.25C17.6642 0 18 0.335786 18 0.75V0.75C18 1.99264 16.9926 3 15.75 3H4.25C3.00736 3 2 1.99264 2 0.75V0.75Z" fill="currentColor" fill-opacity="0.5"/><path d="M2 19.25C2 18.0074 3.00736 17 4.25 17H15.75C16.9926 17 18 18.0074 18 19.25V19.25C18 19.6642 17.6642 20 17.25 20H2.75C2.33579 20 2 19.6642 2 19.25V19.25Z" fill="currentColor" fill-opacity="0.5"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.news">Новости</div>
           </div>
           <div class="tab-btn" data-tab="builds">
-            <span class="tab-btn-icon" data-icon="builds" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.builds">??? ??????</div>
+            <span class="tab-btn-icon" data-icon="builds" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M1 7.09017C1 5.19631 2.07001 3.46499 3.76393 2.61803L8.10557 0.447213C8.69377 0.153113 9.34237 0 10 0C10.6576 0 11.3062 0.153113 11.8944 0.447214L16.2361 2.61803C17.93 3.46499 19 5.19631 19 7.09017V12.9098C19 14.8037 17.93 16.535 16.2361 17.382L11.8944 19.5528C11.3062 19.8469 10.6576 20 10 20C9.34237 20 8.69377 19.8469 8.10557 19.5528L3.76393 17.382C2.07001 16.535 1 14.8037 1 12.9098V7.09017Z" fill="currentColor" fill-opacity="0.5"/><path d="M17 12.9102V7.5L10 11L3 7.5V7.08984C3.00005 6.58726 3.12572 6.1038 3.35382 5.67691L10 9L16.6462 5.67691C16.3587 5.13881 15.9084 4.69059 15.3418 4.40723L11 2.23633C10.6895 2.08108 10.3471 2 10 2C9.65286 2 9.31049 2.08108 9 2.23633L4.6582 4.40723C4.0916 4.69059 3.64134 5.13881 3.35382 5.67691L2 5V7L3 7.5V12.9102C3.00012 14.0462 3.6421 15.0846 4.6582 15.5928L9 17.7637C9.31049 17.9189 9.65286 18 10 18C10.3471 18 10.6895 17.9189 11 17.7637L15.3418 15.5928C16.3579 15.0846 16.9999 14.0462 17 12.9102ZM10 20C9.34237 20 8.69367 19.8468 8.10547 19.5527L3.76367 17.3818C2.17573 16.5877 1.1364 15.0165 1.0127 13.2627L1 12.9102V7.08984C1.00012 5.31439 1.94076 3.68204 3.4541 2.78711L3.76367 2.61816L8.10547 0.447266C8.69367 0.153165 9.34237 0 10 0C10.6576 0 11.3063 0.153165 11.8945 0.447266L16.2363 2.61816C17.93 3.46512 18.9999 5.19621 19 7.08984V12.9102L18.9873 13.2627C18.8636 15.0165 17.8243 16.5877 16.2363 17.3818L11.8945 19.5527L11.6709 19.6562C11.1437 19.8825 10.5754 20 10 20Z" fill="currentColor"/><path d="M2 5V7L3 7.5V7.08984C3.00005 6.58726 3.12572 6.1038 3.35382 5.67691L2 5Z" fill="currentColor"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.builds">Мои сборки</div>
           </div>
           <div class="tab-btn" data-tab="mods">
-            <span class="tab-btn-icon" data-icon="mods" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.mods">??????? ?????</div>
+            <span class="tab-btn-icon" data-icon="mods" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M0 4.5C0 3.10218 0 2.40326 0.228361 1.85195C0.532843 1.11687 1.11687 0.532843 1.85195 0.228361C2.40326 0 3.10218 0 4.5 0C5.89782 0 6.59674 0 7.14805 0.228361C7.88313 0.532843 8.46716 1.11687 8.77164 1.85195C9 2.40326 9 3.10218 9 4.5C9 5.89782 9 6.59674 8.77164 7.14805C8.46716 7.88313 7.88313 8.46716 7.14805 8.77164C6.59674 9 5.89782 9 4.5 9C3.10218 9 2.40326 9 1.85195 8.77164C1.11687 8.46716 0.532843 7.88313 0.228361 7.14805C0 6.59674 0 5.89782 0 4.5Z" fill="currentColor"/><path d="M0 15.5C0 14.1022 0 13.4033 0.228361 12.8519C0.532843 12.1169 1.11687 11.5328 1.85195 11.2284C2.40326 11 3.10218 11 4.5 11C5.89782 11 6.59674 11 7.14805 11.2284C7.88313 11.5328 8.46716 12.1169 8.77164 12.8519C9 13.4033 9 14.1022 9 15.5C9 16.8978 9 17.5967 8.77164 18.1481C8.46716 18.8831 7.88313 19.4672 7.14805 19.7716C6.59674 20 5.89782 20 4.5 20C3.10218 20 2.40326 20 1.85195 19.7716C1.11687 19.4672 0.532843 18.8831 0.228361 18.1481C0 17.5967 0 16.8978 0 15.5Z" fill="currentColor"/><path d="M11 15.5C11 14.1022 11 13.4033 11.2284 12.8519C11.5328 12.1169 12.1169 11.5328 12.8519 11.2284C13.4033 11 14.1022 11 15.5 11C16.8978 11 17.5967 11 18.1481 11.2284C18.8831 11.5328 19.4672 12.1169 19.7716 12.8519C20 13.4033 20 14.1022 20 15.5C20 16.8978 20 17.5967 19.7716 18.1481C19.4672 18.8831 18.8831 19.4672 18.1481 19.7716C17.5967 20 16.8978 20 15.5 20C14.1022 20 13.4033 20 12.8519 19.7716C12.1169 19.4672 11.5328 18.8831 11.2284 18.1481C11 17.5967 11 16.8978 11 15.5Z" fill="currentColor"/><path d="M12.7041 1.70406C13.5726 0.835561 14.0068 0.401313 14.4912 0.200657C15.1371 -0.0668855 15.8629 -0.0668855 16.5088 0.200657C16.9932 0.401313 17.4274 0.835561 18.2959 1.70406C19.1644 2.57256 19.5987 3.0068 19.7993 3.49123C20.0669 4.13713 20.0669 4.86286 19.7993 5.50877C19.5987 5.9932 19.1644 6.42744 18.2959 7.29594C17.4274 8.16444 16.9932 8.59869 16.5088 8.79934C15.8629 9.06688 15.1371 9.06688 14.4912 8.79934C14.0068 8.59869 13.5726 8.16444 12.7041 7.29594C11.8356 6.42744 11.4013 5.9932 11.2007 5.50877C10.9331 4.86286 10.9331 4.13713 11.2007 3.49123C11.4013 3.0068 11.8356 2.57256 12.7041 1.70406Z" fill="currentColor"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.mods">Каталог модов</div>
           </div>
           <div class="tab-btn" data-tab="servers">
-            <span class="tab-btn-icon" data-icon="servers" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.servers">???????</div>
+            <span class="tab-btn-icon" data-icon="servers" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M0 14C0 12.8954 0.895431 12 2 12C3.10457 12 4 12.8954 4 14V16C4 17.1046 3.10457 18 2 18C0.895431 18 0 17.1046 0 16V14Z" fill="currentColor"/><path d="M8 9C8 7.89543 8.89543 7 10 7C11.1046 7 12 7.89543 12 9V16C12 17.1046 11.1046 18 10 18C8.89543 18 8 17.1046 8 16V9Z" fill="currentColor"/><path d="M16 4C16 2.89543 16.8954 2 18 2C19.1046 2 20 2.89543 20 4V16C20 17.1046 19.1046 18 18 18C16.8954 18 16 17.1046 16 16V4Z" fill="currentColor"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.servers">Серверы</div>
           </div>
           <div class="tab-btn" data-tab="host">
-            <span class="tab-btn-icon" data-icon="host" aria-hidden="true"></span>
+            <span class="tab-btn-icon" data-icon="host" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M0 4.5C0 3.10218 0 2.40326 0.228361 1.85195C0.532843 1.11687 1.11687 0.532843 1.85195 0.228361C2.40326 0 3.10218 0 4.5 0H15.5C16.8978 0 17.5967 0 18.1481 0.228361C18.8831 0.532843 19.4672 1.11687 19.7716 1.85195C20 2.40326 20 3.10218 20 4.5C20 5.89782 20 6.59674 19.7716 7.14805C19.4672 7.88313 18.8831 8.46716 18.1481 8.77164C17.5967 9 16.8978 9 15.5 9H4.5C3.10218 9 2.40326 9 1.85195 8.77164C1.11687 8.46716 0.532843 7.88313 0.228361 7.14805C0 6.59674 0 5.89782 0 4.5ZM3.61732 5.92388C3.80109 6 4.03406 6 4.5 6C4.96594 6 5.19891 6 5.38268 5.92388C5.62771 5.82239 5.82239 5.62771 5.92388 5.38268C6 5.19891 6 4.96594 6 4.5C6 4.03406 6 3.80109 5.92388 3.61732C5.82239 3.37229 5.62771 3.17761 5.38268 3.07612C5.19891 3 4.96594 3 4.5 3C4.03406 3 3.80109 3 3.61732 3.07612C3.37229 3.17761 3.17761 3.37229 3.07612 3.61732C3 3.80109 3 4.03406 3 4.5C3 4.96594 3 5.19891 3.07612 5.38268C3.17761 5.62771 3.37229 5.82239 3.61732 5.92388Z" fill="currentColor"/><path d="M0 15.5C0 14.1022 0 13.4033 0.228361 12.8519C0.532843 12.1169 1.11687 11.5328 1.85195 11.2284C2.40326 11 3.10218 11 4.5 11H15.5C16.8978 11 17.5967 11 18.1481 11.2284C18.8831 11.5328 19.4672 12.1169 19.7716 12.8519C20 13.4033 20 14.1022 20 15.5C20 16.8978 20 17.5967 19.7716 18.1481C19.4672 18.8831 18.8831 19.4672 18.1481 19.7716C17.5967 20 16.8978 20 15.5 20H4.5C3.10218 20 2.40326 20 1.85195 19.7716C1.11687 19.4672 0.532843 18.8831 0.228361 18.1481C0 17.5967 0 16.8978 0 15.5ZM3.61732 16.9239C3.80109 17 4.03406 17 4.5 17C4.96594 17 5.19891 17 5.38268 16.9239C5.62771 16.8224 5.82239 16.6277 5.92388 16.3827C6 16.1989 6 15.9659 6 15.5C6 15.0341 6 14.8011 5.92388 14.6173C5.82239 14.3723 5.62771 14.1776 5.38268 14.0761C5.19891 14 4.96594 14 4.5 14C4.03406 14 3.80109 14 3.61732 14.0761C3.37229 14.1776 3.17761 14.3723 3.07612 14.6173C3 14.8011 3 15.0341 3 15.5C3 15.9659 3 16.1989 3.07612 16.3827C3.17761 16.6277 3.37229 16.8224 3.61732 16.9239Z" fill="currentColor"/></svg></span>
             <div class="tab-btn-title" data-i18n="tab.host">Хостинг</div>
           </div>
           <div class="tab-btn" data-tab="skins">
-            <span class="tab-btn-icon" data-icon="skins" aria-hidden="true"></span>
-            <div class="tab-btn-title" data-i18n="tab.skins">?????</div>
+            <span class="tab-btn-icon" data-icon="skins" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M1.47795 3.34921C1.78298 1.9766 3.00042 1 4.40651 1H6.25C6.66421 1 7 1.33579 7 1.75C7 2.99264 8.00736 4 9.25 4H10.75C11.9926 4 13 2.99264 13 1.75C13 1.33579 13.3358 1 13.75 1H15.5935C16.9996 1 18.217 1.9766 18.522 3.34921L19.8514 9.33111C19.9409 9.73425 19.7735 10.151 19.4299 10.3801L17.6821 11.5453C17.2855 11.8097 16.7574 11.7574 16.4203 11.4203L16 11V17C16 18.1046 15.1046 19 14 19H6C4.89543 19 4 18.1046 4 17V11L3.57969 11.4203C3.24262 11.7574 2.7145 11.8097 2.31788 11.5453L0.57013 10.3801C0.226508 10.151 0.0590546 9.73425 0.148643 9.33111L1.47795 3.34921Z" fill="currentColor"/></svg></span>
+            <div class="tab-btn-title" data-i18n="tab.skins">Скины</div>
           </div>
           <div class="tab-btn" data-tab="ai">
-            <span class="tab-btn-icon" data-icon="ai" aria-hidden="true"></span>
+            <span class="tab-btn-icon" data-icon="ai" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M0 9.48C0 6.23285 0 4.60927 0.611835 3.36037C1.19764 2.16458 2.16458 1.19764 3.36037 0.611835C4.60927 0 6.23285 0 9.48 0H10.52C13.7672 0 15.3907 0 16.6396 0.611835C17.8354 1.19764 18.8024 2.16458 19.3882 3.36037C20 4.60927 20 6.23285 20 9.48V10.52C20 13.7672 20 15.3907 19.3882 16.6396C18.8024 17.8354 17.8354 18.8024 16.6396 19.3882C15.3907 20 13.7672 20 10.52 20H9.48C6.23285 20 4.60927 20 3.36037 19.3882C2.16458 18.8024 1.19764 17.8354 0.611835 16.6396C0 15.3907 0 13.7672 0 10.52V9.48ZM16 11.5V8.5C16 7.67157 15.3284 7 14.5 7C13.6716 7 13 7.67157 13 8.5V11.5C13 12.3284 13.6716 13 14.5 13C15.3284 13 16 12.3284 16 11.5ZM7 11.5V8.5C7 7.67157 6.32843 7 5.5 7C4.67157 7 4 7.67157 4 8.5V11.5C4 12.3284 4.67157 13 5.5 13C6.32843 13 7 12.3284 7 11.5Z" fill="currentColor"/></svg></span>
             <div class="tab-btn-title" data-i18n="tab.ai">Агент</div>
           </div>
           <div class="tab-btn" data-tab="messenger">
-            <span class="tab-btn-icon" data-icon="chats" aria-hidden="true"></span>
+            <span class="tab-btn-icon" data-icon="chats" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M6.4 0H13.6C15.8402 0 16.9603 0 17.816 0.435974C18.5686 0.819467 19.1805 1.43139 19.564 2.18404C20 3.03968 20 4.15979 20 6.4V9.6C20 11.8402 20 12.9603 19.564 13.816C19.1805 14.5686 18.5686 15.1805 17.816 15.564C16.9603 16 15.8402 16 13.6 16H7.32548C6.8363 16 6.59171 16 6.36154 16.0553C6.15746 16.1043 5.96237 16.1851 5.78343 16.2947C5.5816 16.4184 5.40865 16.5914 5.06274 16.9373L2.41421 19.5858C2.149 19.851 1.78929 20 1.41421 20C0.633165 20 0 19.3668 0 18.5858V6.4C0 4.15979 0 3.03968 0.435974 2.18404C0.819467 1.43139 1.43139 0.819467 2.18404 0.435974C3.03968 0 4.15979 0 6.4 0ZM15 4H5C4.44772 4 4 4.44772 4 5C4 5.55228 4.44772 6 5 6H15C15.5523 6 16 5.55228 16 5C16 4.44772 15.5523 4 15 4ZM9 9H5C4.44772 9 4 9.44772 4 10C4 10.5523 4.44772 11 5 11H9C9.55228 11 10 10.5523 10 10C10 9.44772 9.55228 9 9 9Z" fill-rule="evenodd" clip-rule="evenodd" fill="currentColor"/></svg></span>
             <div class="tab-btn-title" data-i18n="tab.messenger">MC Messenger</div>
             <span class="tab-btn-badge" id="msgr-tab-badge" hidden aria-hidden="true">0</span>
           </div>
@@ -164,7 +170,7 @@
         <div id="sidebar-cards">
           <!-- Quick Launch -->
           <div class="sidebar-card" id="quick-launch">
-            <div class="sidebar-card-label" data-i18n="sidebar.quickLaunch">??????? ??????</div>
+            <div class="sidebar-card-label" data-i18n="sidebar.quickLaunch">Быстрый запуск</div>
             <div class="sidebar-card-content">
               <div class="sidebar-card-icon" id="quick-launch-icon">
                 <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
@@ -173,7 +179,7 @@
                 </svg>
               </div>
               <div class="sidebar-card-titles">
-                <div class="sidebar-card-title" id="quick-launch-name" data-i18n="sidebar.noBuilds">??? ??????</div>
+                <div class="sidebar-card-title" id="quick-launch-name" data-i18n="sidebar.noBuilds">Нет сборок</div>
                 <div class="sidebar-card-version" id="quick-launch-version"></div>
               </div>
             </div>
@@ -181,7 +187,7 @@
 
           <!-- Now Playing -->
           <div class="sidebar-card hidden" id="running-indicator">
-            <div class="sidebar-card-label" data-i18n="sidebar.inGame">? ????</div>
+            <div class="sidebar-card-label" data-i18n="sidebar.inGame">В игре</div>
             <div class="sidebar-card-content">
               <div class="sidebar-card-icon" id="running-indicator-icon">
                 <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
@@ -198,7 +204,7 @@
 
           <!-- LastServer -->
           <div class="sidebar-card" id="last-server">
-            <div class="sidebar-card-label" data-i18n="sidebar.lastServer">????????? ??????</div>
+            <div class="sidebar-card-label" data-i18n="sidebar.lastServer">Последний сервер</div>
             <div class="sidebar-card-content">
               <div class="sidebar-card-icon" id="last-server-icon">
                 <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
@@ -209,7 +215,7 @@
                 </svg>
               </div>
               <div class="sidebar-card-titles">
-                <div class="sidebar-card-title" id="last-server-name" data-i18n="sidebar.noServers">??? ????????</div>
+                <div class="sidebar-card-title" id="last-server-name" data-i18n="sidebar.noServers">Нет серверов</div>
                 <div class="sidebar-card-version sidebar-srv-meta" id="last-server-version"></div>
               </div>
             </div>
@@ -234,7 +240,7 @@
         <!-- AccountSelector -->
         <div class="account-selector" id="account-selector">
           <div class="account-skin">
-            <img class="account-skin-img" src="" alt="" style="display:none;">
+            <img class="account-skin-img" data-uc-keep="1" src="" alt="" style="display:none;">
             <svg class="account-skin-placeholder" width="32" height="32" viewBox="0 0 32 32" fill="none">
               <circle cx="14" cy="14" r="13" stroke="#9E9E9E" stroke-width="2" />
               <circle cx="14" cy="9" r="5" fill="#9E9E9E" />
@@ -244,7 +250,7 @@
           </div>
           <div class="account-info">
             <div class="account-nickname">Player</div>
-            <div class="account-type">????????</div>
+            <div class="account-type">Оффлайн</div>
           </div>
           <div class="account-arrow">
             <svg width="12" height="7" viewBox="0 0 12 7" fill="none">
@@ -356,7 +362,7 @@
               <div class="tab-title-block">
                 <img class="tab-title-icon" src="../../assets/tabsIcons/builds.svg" alt="">
                 <div class="tab-title-texts">
-                  <h1 data-i18n="tab.builds">??? ??????</h1>
+                  <h1 data-i18n="tab.builds">Мои сборки</h1>
                   <p data-i18n="builds.subtitle">?????????? ?????? ???????? Minecraft</p>
                 </div>
               </div>
@@ -364,7 +370,7 @@
                 <button class="action-btn ghost" id="import-build-btn">
                   <span class="action-btn__icon" style="--action-icon: url('../../assets/icons/import.svg')"
                     aria-hidden="true"></span>
-                  <span data-i18n="builds.import">??????</span>
+                  <span data-i18n="builds.import">Импорт</span>
                 </button>
                 
                   <button class="action-btn ghost" id="add-build-group-btn">
@@ -374,7 +380,7 @@
                   <button class="action-btn" id="add-build-btn">
                   <span class="action-btn__icon" style="--action-icon: url('../../assets/icons/add.svg')"
                     aria-hidden="true"></span>
-                  <span data-i18n="builds.add">???????? ??????</span>
+                  <span data-i18n="builds.add">Добавить сборку</span>
                 </button>
               </div>
             </div>
@@ -391,7 +397,7 @@
               <div class="tab-title-block">
                 <img class="tab-title-icon" src="../../assets/tabsIcons/modscatalog.svg" alt="">
                 <div class="tab-title-texts">
-                  <h1 data-i18n="tab.mods">??????? ?????</h1>
+                  <h1 data-i18n="tab.mods">Каталог модов</h1>
                   <p data-i18n="mods.subtitle">????, ???????, ???????? ? ?????? ??????</p>
                 </div>
               </div>
@@ -414,12 +420,12 @@
                     data-i18n-ph="mods.searchPlaceholder">
                 </div>
                 <div id="mods-categories" class="categories-row">
-                  <button class="category-btn active" data-category="all" data-i18n="mods.cat.all">???</button>
-                  <button class="category-btn" data-category="mod" data-i18n="mods.cat.mod">????</button>
-                  <button class="category-btn" data-category="modpack" data-i18n="mods.cat.modpack">???????</button>
+                  <button class="category-btn active" data-category="all" data-i18n="mods.cat.all">Все</button>
+                  <button class="category-btn" data-category="mod" data-i18n="mods.cat.mod">Моды</button>
+                  <button class="category-btn" data-category="modpack" data-i18n="mods.cat.modpack">Модпаки</button>
                   <button class="category-btn" data-category="resourcepack"
-                    data-i18n="mods.cat.resourcepack">????????</button>
-                  <button class="category-btn" data-category="shader" data-i18n="mods.cat.shader">???????</button>
+                    data-i18n="mods.cat.resourcepack">Текстуры</button>
+                  <button class="category-btn" data-category="shader" data-i18n="mods.cat.shader">Шейдеры</button>
                   <button class="category-btn" data-category="datapack" data-i18n="mods.cat.datapack">????-????</button>
                 </div>
                 <div id="mods-filters-bar">
@@ -479,23 +485,23 @@
                     <div class="stngs-select-wrap mods-select-wrap">
                       <select class="stngs-select-hidden" id="mods-version-select" title=""
                         data-i18n-title="mods.filter.version">
-                        <option value="" data-i18n="mods.filter.allVersions">??? ??????</option>
+                        <option value="" data-i18n="mods.filter.allVersions">Все версии</option>
                       </select>
                       <button type="button" class="stngs-select-btn">
-                        <span class="stngs-select-value" data-i18n="mods.filter.allVersions">??? ??????</span>
+                        <span class="stngs-select-value" data-i18n="mods.filter.allVersions">Все версии</span>
                         <svg class="stngs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none">
                           <path d="M2 4L6 8L10 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
                             stroke-linejoin="round" />
                         </svg>
                       </button>
                       <div class="stngs-select-menu select-scroll-menu" id="mods-version-menu">
-                        <div class="stngs-select-opt" data-value="" data-i18n="mods.filter.allVersions">??? ??????</div>
+                        <div class="stngs-select-opt" data-value="" data-i18n="mods.filter.allVersions">Все версии</div>
                       </div>
                     </div>
                     <div class="mods-filters-pop">
                       <button class="mods-filter-btn" id="mods-filters-toggle" title=""
                         data-i18n-title="mods.filter.toggle">
-                        <span data-i18n="mods.filter.btn">???????</span>
+                        <span data-i18n="mods.filter.btn">Фильтры</span>
                         <span class="mods-filter-count" id="mods-filters-count" style="display:none">0</span>
                         <svg class="mods-filter-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none">
                           <path d="M2 4L6 8L10 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
@@ -504,7 +510,7 @@
                       </button>
                       <div class="mods-filters-popup" id="mods-filters-popup">
                         <div class="mods-filter-block">
-                          <span class="mods-filter-label" data-i18n="mods.filter.loaders">??????????</span>
+                          <span class="mods-filter-label" data-i18n="mods.filter.loaders">Загрузчики</span>
                           <div class="mods-chip-group" id="mods-loader-chips">
                             <button class="mods-chip" data-loader="fabric">Fabric</button>
                             <button class="mods-chip" data-loader="forge">Forge</button>
@@ -513,29 +519,28 @@
                           </div>
                         </div>
                         <div class="mods-filter-block">
-                          <span class="mods-filter-label" data-i18n="mods.filter.tags">?????</span>
+                          <span class="mods-filter-label" data-i18n="mods.filter.tags">Жанры</span>
                           <div class="mods-chip-group" id="mods-tag-chips">
                             <button class="mods-chip" data-tag="performance"
-                              data-i18n="mods.filter.tag.performance">??????????????????</button>
-                            <button class="mods-chip" data-tag="worldgen" data-i18n="mods.filter.tag.worldgen">?????????
-                              ????</button>
+                              data-i18n="mods.filter.tag.performance">Производительность</button>
+                            <button class="mods-chip" data-tag="worldgen" data-i18n="mods.filter.tag.worldgen">Генерация мира</button>
                             <button class="mods-chip" data-tag="technology"
-                              data-i18n="mods.filter.tag.technology">??????????</button>
-                            <button class="mods-chip" data-tag="magic" data-i18n="mods.filter.tag.magic">?????</button>
+                              data-i18n="mods.filter.tag.technology">Технологии</button>
+                            <button class="mods-chip" data-tag="magic" data-i18n="mods.filter.tag.magic">Магия</button>
                             <button class="mods-chip" data-tag="adventure"
-                              data-i18n="mods.filter.tag.adventure">???????????</button>
+                              data-i18n="mods.filter.tag.adventure">Приключения</button>
                             <button class="mods-chip" data-tag="decoration"
-                              data-i18n="mods.filter.tag.decoration">?????</button>
-                            <button class="mods-chip" data-tag="food" data-i18n="mods.filter.tag.food">???</button>
+                              data-i18n="mods.filter.tag.decoration">Декор</button>
+                            <button class="mods-chip" data-tag="food" data-i18n="mods.filter.tag.food">Еда</button>
                             <button class="mods-chip" data-tag="game-mechanics"
-                              data-i18n="mods.filter.tag.mechanics">????????</button>
+                              data-i18n="mods.filter.tag.mechanics">Механики</button>
                             <button class="mods-chip" data-tag="library"
-                              data-i18n="mods.filter.tag.library">??????????</button>
+                              data-i18n="mods.filter.tag.library">Библиотеки</button>
                             <button class="mods-chip" data-tag="utility"
-                              data-i18n="mods.filter.tag.utility">???????</button>
+                              data-i18n="mods.filter.tag.utility">Утилиты</button>
                             <button class="mods-chip" data-tag="storage"
-                              data-i18n="mods.filter.tag.storage">?????????</button>
-                            <button class="mods-chip" data-tag="combat" data-i18n="mods.filter.tag.combat">???</button>
+                              data-i18n="mods.filter.tag.storage">Хранилища</button>
+                            <button class="mods-chip" data-tag="combat" data-i18n="mods.filter.tag.combat">Бой</button>
                           </div>
                         </div>
                         <div class="mods-filter-actions">
@@ -548,7 +553,7 @@
                                 d="M1.06066 12C0.474874 12 5.66382e-09 11.5251 1.26493e-08 10.9393C1.60038e-08 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 1.27096e-07 10.9393 1.30451e-07C11.5251 1.37436e-07 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z"
                                 fill="currentColor" />
                             </svg>
-                            <span data-i18n="mods.filter.clear">????????</span>
+                            <span data-i18n="mods.filter.clear">Сбросить</span>
                           </button>
                         </div>
                       </div>
@@ -783,16 +788,11 @@
               <div class="tab-title-block">
                 <img class="tab-title-icon" src="../../assets/tabsIcons/skins.svg" alt="">
                 <div class="tab-title-texts">
-                  <h1 data-i18n="tab.skins">?????</h1>
-                  <p data-i18n="skins.subtitle">?????????? ?????? ??????? ? ???????</p>
+                  <h1 data-i18n="tab.skins">Скины</h1>
+                  <p data-i18n="skins.subtitle">Управляйте своими скинами и плащами</p>
                 </div>
               </div>
               <div class="tab-actions">
-                <button class="action-btn" id="upload-skin-btn">
-                  <span class="action-btn__icon" style="--action-icon: url('../../assets/icons/upload.svg')"
-                    aria-hidden="true"></span>
-                  <span data-i18n="btn.uploadSkin">????????? ????</span>
-                </button>
                 <input type="file" id="skin-file-input" accept="image/png" style="display:none;">
                 <input type="file" id="cape-file-input" accept="image/png" style="display:none;">
               </div>
@@ -866,8 +866,8 @@
 
                 <div class="skin-preview-top">
                   <div class="skin-preview-titles">
-                    <div class="skin-preview-title" data-i18n="skins.current">??????? ????</div>
-                    <div class="skin-preview-name" id="skin-current-name" data-i18n="skins.default">???????????</div>
+                    <div class="skin-preview-title" data-i18n="skins.current">Текущий скин</div>
+                    <div class="skin-preview-name" id="skin-current-name" data-i18n="skins.default">Стандартный</div>
                   </div>
                   <div class="skin-preview-badges">
                     <span class="skin-badge accent" id="skin-current-model"></span>
@@ -886,16 +886,16 @@
                   </svg>
                 </button>
 
-                <div class="skin-stage-hint" data-i18n="skins.dragHint">???????? ?????, ????? ?????????</div>
+                <div class="skin-stage-hint" data-i18n="skins.dragHint">Потяните мышью, чтобы повернуть</div>
 
                 <div class="skin-stage-controls">
                   <div class="skin-pose-presets" id="skin-pose-presets" role="group" aria-label="Pose presets">
                     <button type="button" class="skin-pose-btn" data-pose="hero"
-                      data-i18n="skins.poseHero">?????</button>
+                      data-i18n="skins.poseHero">Герой</button>
                     <button type="button" class="skin-pose-btn" data-pose="bust"
-                      data-i18n="skins.poseBust">????</button>
+                      data-i18n="skins.poseBust">Бюст</button>
                     <button type="button" class="skin-pose-btn" data-pose="back"
-                      data-i18n="skins.poseBack">?????</button>
+                      data-i18n="skins.poseBack">Спина</button>
                     <button type="button" class="skin-pose-btn" data-pose="discord"
                       data-i18n="skins.poseDiscord">Discord</button>
                   </div>
@@ -928,8 +928,8 @@
                         data-i18n="skins.animHello">Привет</button>
                       <button type="button" class="skin-anim-option" data-anim="look"
                         data-i18n="skins.animLook">Кивок</button>
-                      <button type="button" class="skin-anim-option" data-anim="cool" data-i18n="skins.animCool">Рука на
-                        сердце</button>
+                      <button type="button" class="skin-anim-option" data-anim="cool"
+                        data-i18n="skins.animCool">Рука на сердце</button>
                       <button type="button" class="skin-anim-option" data-anim="think"
                         data-i18n="skins.animThink">Думать</button>
                       <button type="button" class="skin-anim-option" data-anim="dab"
@@ -942,27 +942,57 @@
                         data-i18n="skins.animSleep">Сон</button>
                       <button type="button" class="skin-anim-option" data-anim="dance"
                         data-i18n="skins.animDance">Танец</button>
+                      <div id="skin-emote-list"></div>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <!-- ????? ????? -->
-              <aside class="skin-rail skin-rail-left" id="skin-rail-left">
-                <div class="skin-panel skin-panel-grow">
-                  <div class="skin-panel-title" data-i18n="skins.saved">??????????? ?????</div>
+              <aside class="skin-rail skin-glass" id="skin-rail-left">
+                <div class="skin-glass-tabs" role="tablist">
+                  <button type="button" class="skin-glass-tab is-active" data-skin-tab="mine" role="tab" aria-selected="true" data-i18n="skins.tabMine">Мои скины</button>
+                  <button type="button" class="skin-glass-tab" id="skin-tab-capes" data-skin-tab="capes" role="tab" aria-selected="false" data-i18n="skins.tabCapes">Мои плащи</button>
+                  <button type="button" class="skin-glass-tab" data-skin-tab="community" role="tab" aria-selected="false" data-i18n="skins.tabCommunity">Каталог</button>
+                </div>
+                <div class="skin-glass-panel" data-skin-panel="mine">
                   <div id="skins-list" class="skins-grid"></div>
                 </div>
-                <div class="skin-rail-lock hidden" id="skins-offline-lock" aria-live="polite">
-                  <p data-i18n="skins.offlineLocked">?? ?? ?????? ?????? ????? ? ????? ?? ???????-????????</p>
-                </div>
-              </aside>
-
-              <!-- ????? ?????? (?????? Microsoft) -->
-              <aside class="skin-rail skin-rail-right" id="skin-rail-right">
-                <div class="skin-panel skin-panel-grow">
-                  <div class="skin-panel-title" data-i18n="skins.capes">?????</div>
+                <div class="skin-glass-panel hidden" data-skin-panel="capes">
+                  <p class="skin-capes-note hidden" id="skin-capes-note" data-i18n="skins.capesLocked">Плащи доступны на аккаунте Microsoft</p>
                   <div id="capes-list" class="capes-row"></div>
+                </div>
+                <div class="skin-glass-panel hidden" data-skin-panel="community">
+                  <div class="skin-catalog-tools">
+                    <div class="search-input-wrapper skin-catalog-search">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M11 11L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                      <input type="search" id="skin-community-search" class="search-input" data-i18n-ph="skins.communitySearch" placeholder="Скин, ник или тег" autocomplete="off" spellcheck="false">
+                    </div>
+                    <button type="button" id="skin-community-refresh" class="skin-catalog-refresh" data-i18n-title="skins.communityRefresh" title="Обновить">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M13.5 8A5.5 5.5 0 1 1 11.2 3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                        <path d="M13.5 2.5V5.5H10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                  </div>
+                  <div id="skin-community-status" class="skin-community-status" hidden></div>
+                  <div id="skin-community-grid" class="skin-community-grid"></div>
+                </div>
+                <div class="skin-ely-managed hidden" id="skin-ely-managed">
+                  <h2 class="skin-ely-managed__title" data-i18n="skins.elyManagedTitle">Аккаунт управляется Ely.by</h2>
+                  <p class="skin-ely-managed__desc" data-i18n="skins.elyManagedDesc">Чтобы поменять скин, зайдите в свой аккаунт Ely.by в браузере и поменяйте скин в вашем личном кабинете</p>
+                  <button type="button" class="skin-ely-open" id="skin-ely-open">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M0 4C0 1.79086 1.79086 0 4 0C4.55228 0 5 0.447715 5 1C5 1.55228 4.55228 2 4 2C2.89543 2 2 2.89543 2 4V12C2 13.1046 2.89543 14 4 14H12C13.1046 14 14 13.1046 14 12C14 11.4477 14.4477 11 15 11C15.5523 11 16 11.4477 16 12C16 14.2091 14.2091 16 12 16H4C1.79086 16 0 14.2091 0 12V4Z" fill="currentColor"/>
+                      <path d="M6.94531 1.00058C6.94531 0.448299 7.39361 0 7.9459 0L14.9444 0C15.4967 0 15.9443 0.447608 15.9443 0.999893L15.945 7.99942C15.945 8.5517 15.4967 9 14.9444 9C14.3924 8.99991 13.9449 8.55207 13.9445 8.00011V3.414L8.87459 8.448C8.48407 8.83853 7.8509 8.83853 7.46038 8.448C7.06986 8.05748 7.06986 7.42431 7.46038 7.03379L12.5303 1.99979L7.94521 2.00048C7.39325 2.00016 6.9454 1.5526 6.94531 1.00058Z" fill="currentColor"/>
+                    </svg>
+                    <span data-i18n="skins.elyOpen">Открыть Ely.by</span>
+                  </button>
+                </div>
+                <div class="skin-rail-lock hidden" id="skins-offline-lock" aria-live="polite">
+                  <p data-i18n="skins.offlineLocked">Скины недоступны для оффлайн-аккаунта</p>
                 </div>
               </aside>
             </div>
@@ -1251,14 +1281,40 @@
 
     <!-- Account Popup (overlay, positioned over everything) -->
     <div id="account-popup" class="hidden">
-      <div class="acc-popup-header" data-i18n="acc.title">????????</div>
-      <div id="acc-popup-list"></div>
-      <div class="acc-popup-separator"></div>
-      <div class="acc-popup-add" id="acc-popup-add">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <path d="M8 3V13M3 8H13" stroke="white" stroke-width="1.5" stroke-linecap="round" />
+      <div class="acc-popup-card" id="acc-card">
+        <div class="acc-popup-card__shot">
+          <canvas id="acc-card-skin" width="180" height="180"></canvas>
+        </div>
+        <div class="acc-popup-card__name" id="acc-card-name">Аккаунт</div>
+        <div class="acc-popup-card__type" id="acc-card-type">Microsoft</div>
+        <div class="acc-popup-card__stats">
+          <span><b id="acc-card-friends">0</b> друзей</span>
+          <span><b id="acc-card-posts">0</b> постов</span>
+          <span><b id="acc-card-likes">0</b> лайков</span>
+        </div>
+        <div class="acc-popup-card__actions">
+          <button type="button" class="acc-popup-card__btn" id="acc-card-customize">Кастомизация профиля</button>
+          <button type="button" class="acc-popup-card__btn is-danger" id="acc-card-logout">Выход из аккаунта</button>
+        </div>
+      </div>
+      <button type="button" class="acc-popup-pick" id="acc-popup-pick">
+        <span>Выбрать аккаунт</span>
+        <svg class="acc-popup-pick__chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <span data-i18n="acc.add">???????? ???????</span>
+      </button>
+      <div class="acc-popup-switch" id="acc-popup-switch">
+        <div class="acc-popup-switch__inner">
+          <div class="acc-popup-header" data-i18n="acc.title">Аккаунты</div>
+          <div id="acc-popup-list"></div>
+          <div class="acc-popup-separator"></div>
+          <div class="acc-popup-add" id="acc-popup-add">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M8 3V13M3 8H13" stroke="white" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span data-i18n="acc.add">Добавить аккаунт</span>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1274,6 +1330,7 @@
             <div class="sf-pm__name-row">
               <span class="sf-pm__name" id="sf-modal-title">РџРѕСЃС�</span>
               <span id="sf-pm-verified"></span>
+              <span id="sf-pm-marks"></span>
             </div>
             <div class="sf-pm__time" id="sf-modal-sub"></div>
           </div>
@@ -1639,15 +1696,8 @@
           </svg>
         </button>
         <div class="msgr-profile">
-          <div class="msgr-profile__skin" id="msgr-profile-skin">
-            <canvas id="msgr-profile-canvas" width="280" height="420"></canvas>
-            <div class="msgr-profile__skin-fallback" id="msgr-profile-skin-fallback" hidden></div>
-          </div>
-          <div class="msgr-profile__feed" id="msgr-profile-feed">
-            <div class="msgr-profile-posts__title">Посты</div>
-            <div class="msgr-profile-posts" id="msgr-profile-posts"></div>
-          </div>
           <div class="msgr-profile__panel">
+            <div class="msgr-profile__banner" id="msgr-profile-banner" hidden></div>
             <div class="msgr-profile__top">
               <div class="msgr-profile__identity">
                 <div class="msgr-avatar msgr-profile__avatar" id="msgr-profile-avatar"></div>
@@ -1655,11 +1705,21 @@
                   <div class="msgr-profile__name-row">
                     <div class="msgr-profile__title" id="msgr-profile-title"></div>
                     <div class="msgr-profile__badges" id="msgr-profile-badges"></div>
+                    <div class="msgr-profile__tag" id="msgr-profile-tag"></div>
                   </div>
+                  <div class="msgr-profile__login" id="msgr-profile-login" hidden></div>
                   <div class="msgr-profile__status" id="msgr-profile-status"></div>
                 </div>
               </div>
             </div>
+            <div class="msgr-profile__icons" id="msgr-profile-icons" hidden></div>
+            <div class="msgr-profile__user-tabs" id="msgr-profile-user-tabs" hidden>
+              <button type="button" class="msgr-profile__user-tab is-active" data-user-tab="main">Основное</button>
+              <button type="button" class="msgr-profile__user-tab" data-user-tab="links">Ссылки</button>
+            </div>
+            <div class="msgr-profile__bio" id="msgr-profile-bio" hidden></div>
+            <div class="msgr-profile__links" id="msgr-profile-links" hidden></div>
+            <div class="msgr-profile__custom" id="msgr-profile-custom" hidden></div>
             <div class="msgr-profile__tabs" id="msgr-profile-tabs" hidden role="tablist">
               <span class="msgr-profile__tabs-pill" id="msgr-profile-tabs-pill" aria-hidden="true"></span>
               <button type="button" class="msgr-profile__tab is-active" id="msgr-profile-tab-info"
@@ -1682,6 +1742,14 @@
                 <div class="msgr-profile__media-grid" id="msgr-profile-media-grid"></div>
               </div>
             </div>
+          </div>
+          <div class="msgr-profile__skin" id="msgr-profile-skin">
+            <canvas id="msgr-profile-canvas" width="280" height="420"></canvas>
+            <div class="msgr-profile__skin-fallback" id="msgr-profile-skin-fallback" hidden></div>
+          </div>
+          <div class="msgr-profile__feed" id="msgr-profile-feed">
+            <div class="msgr-profile-posts__title">Посты</div>
+            <div class="msgr-profile-posts" id="msgr-profile-posts"></div>
           </div>
         </div>
       </div>
@@ -1824,8 +1892,8 @@
             </svg>
           </div>
           <div class="modal-header-text">
-            <div class="modal-header-title" data-i18n="accReq.title">??????? ?? ??????</div>
-            <div class="modal-header-sub" data-i18n="accReq.sub">??? ???????? ?????? ? ???? ????? ??????? ???????</div>
+            <div class="modal-header-title" data-i18n="accReq.title">Аккаунт не найден</div>
+            <div class="modal-header-sub" data-i18n="accReq.sub">Для создания сборок и игры нужен игровой аккаунт</div>
           </div>
           <button class="modal-close" id="modal-acc-req-close">
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -1843,8 +1911,8 @@
             ? Microsoft ???????, ??? ???????? ???????-???????.</div>
         </div>
         <div class="modal-footer">
-          <button class="stngs-btn ghost" id="modal-acc-req-later" data-i18n="accReq.later">?????</button>
-          <button class="stngs-btn primary" id="modal-acc-req-add" data-i18n="acc.add">???????? ???????</button>
+          <button class="stngs-btn ghost" id="modal-acc-req-later" data-i18n="accReq.later">Позже</button>
+          <button class="stngs-btn primary" id="modal-acc-req-add" data-i18n="acc.add">Добавить аккаунт</button>
         </div>
       </div>
     </div>
@@ -1866,7 +1934,7 @@
             </svg>
           </div>
           <div class="modal-header-text">
-            <div class="modal-header-title" data-i18n="acc.addTitle">???????? ???????</div>
+            <div class="modal-header-title" data-i18n="acc.addTitle">Добавить аккаунт</div>
             <div class="modal-header-sub" data-i18n="acc.addSub">????????, ??? ?? ?????? ??????</div>
           </div>
           <button class="modal-close" id="modal-account-close">
@@ -1903,7 +1971,7 @@
                     </svg>
                   </div>
                 </div>
-                <div class="acc-modal-card-title" data-i18n="acc.licenseTitle">? ???? ????????</div>
+                <div class="acc-modal-card-title" data-i18n="acc.licenseTitle">У меня лицензия</div>
                 <div class="acc-modal-card-desc" data-i18n="acc.licenseDesc">???????? ????? ???????? ? ????????????: ???
                   ???? ? ????</div>
               </div>
@@ -1948,7 +2016,7 @@
                     </svg>
                   </div>
                 </div>
-                <div class="acc-modal-card-title" data-i18n="acc.newbieTitle">? ???????</div>
+                <div class="acc-modal-card-title" data-i18n="acc.newbieTitle">Я новичок</div>
                 <div class="acc-modal-card-desc" data-i18n="acc.newbieDesc">?????? ????? ?????? ? Minecraft ? ??????????
                   ????? ????????</div>
               </div>
@@ -1978,8 +2046,8 @@
           </div>
         </div>
         <div class="modal-footer">
-          <button class="stngs-btn ghost hidden" id="acc-modal-back" data-i18n="btn.back">?????</button>
-          <button class="stngs-btn primary hidden" id="acc-modal-offline-submit" data-i18n="btn.add">????????</button>
+          <button class="stngs-btn ghost hidden" id="acc-modal-back" data-i18n="btn.back">Назад</button>
+          <button class="stngs-btn primary hidden" id="acc-modal-offline-submit" data-i18n="btn.add">Добавить</button>
           <button class="stngs-btn primary" id="acc-modal-next" data-i18n="btn.next" disabled>?????</button>
         </div>
       </div>
@@ -2052,20 +2120,20 @@
           </button>
         </div>
         <div class="about-body">
-          <div class="about-row"><span data-i18n="about.platform">?????????</span><span id="about-platform">?</span>
+          <div class="about-row"><span data-i18n="about.platform">Платформа</span><span id="about-platform">?</span>
           </div>
-          <div class="about-row"><span>Node</span><span id="about-node">--</span></div>
-          <div class="about-row"><span data-i18n="about.engine">??????</span><span>eml-lib</span></div>
-          <button class="about-copy-btn" id="about-copy-btn" data-i18n="btn.copy">??????????</button>
+          <div class="about-row"><span data-i18n="about.rust">Версия Rust</span><span id="about-node">--</span></div>
+          <div class="about-row"><span data-i18n="about.engine">Движок</span><span>uclient-rust-eml</span></div>
+          <button class="about-copy-btn" id="about-copy-btn" data-i18n="btn.copy">Копировать</button>
           <div class="about-divider"></div>
           <div class="about-tg-block">
             <div class="about-tg-text" data-i18n-html="about.tgText">??????? ? ??????????<br>? ????? Telegram</div>
-            <button class="about-tg-btn" id="about-tg-btn" data-i18n="btn.open">???????</button>
+            <button class="about-tg-btn" id="about-tg-btn" data-i18n="btn.open">Открыть</button>
           </div>
           <div class="about-authors">
             <div class="about-author-chip">
               <div class="name">Undefined Studio</div>
-              <div class="role" data-i18n="about.studioRole">?????? ? ???????????</div>
+              <div class="role" data-i18n="about.studioRole">Студия и разработчик</div>
             </div>
             <div class="about-author-chip">
               <div class="name">Kolibra Group</div>
@@ -2084,52 +2152,22 @@
     <!-- ===== SETTINGS MODAL ===== -->
     <div id="modal-settings" class="hidden">
       <div class="stngs-settings-card">
-        <div class="stngs-header">
-          <div class="stngs-header-icon">
-            <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
-              <path
-                d="M27 18C27 13.0294 22.9706 9 18 9C13.0294 9 9 13.0294 9 18C9 22.9706 13.0294 27 18 27V30C11.3726 30 6 24.6274 6 18C6 11.3726 11.3726 6 18 6C24.6274 6 30 11.3726 30 18C30 24.6274 24.6274 30 18 30V27C22.9706 27 27 22.9706 27 18Z"
-                fill="white" />
-              <path d="M14 2C14 0.895431 14.8954 0 16 0H20C21.1046 0 22 0.895431 22 2V8H14V2Z" fill="white" />
-              <path d="M22 34C22 35.1046 21.1046 36 20 36H16C14.8954 36 14 35.1046 14 34V28H22V34Z" fill="white" />
-              <path d="M34 14C35.1046 14 36 14.8954 36 16V20C36 21.1046 35.1046 22 34 22H28V14H34Z" fill="white" />
-              <path
-                d="M2 22C0.89543 22 -1.73816e-07 21.1046 0 20L6.29444e-07 16C8.03261e-07 14.8954 0.895431 14 2 14L8 14L8 22H2Z"
-                fill="white" />
-              <path
-                d="M32.1422 26.4852C32.9232 27.2662 32.9232 28.5326 32.1422 29.3136L29.3138 32.1421C28.5327 32.9231 27.2664 32.9231 26.4853 32.1421L22.2427 27.8994L27.8995 22.2426L32.1422 26.4852Z"
-                fill="white" />
-              <path
-                d="M3.85782 9.5148C3.07677 8.73375 3.07677 7.46742 3.85782 6.68637L6.68625 3.85794C7.46729 3.0769 8.73362 3.0769 9.51467 3.85795L13.7573 8.10059L8.10046 13.7574L3.85782 9.5148Z"
-                fill="white" />
-              <path
-                d="M9.5148 32.1424C8.73375 32.9235 7.46742 32.9235 6.68637 32.1424L3.85795 29.314C3.0769 28.533 3.0769 27.2666 3.85795 26.4856L8.10059 22.2429L13.7574 27.8998L9.5148 32.1424Z"
-                fill="white" />
-              <path
-                d="M26.4852 3.85757C27.2662 3.07652 28.5326 3.07652 29.3136 3.85757L32.1421 6.686C32.9231 7.46705 32.9231 8.73338 32.1421 9.51443L27.8994 13.7571L22.2426 8.10021L26.4852 3.85757Z"
-                fill="white" />
-              <path
-                d="M23 18C23 20.7614 20.7614 23 18 23C15.2386 23 13 20.7614 13 18C13 15.2386 15.2386 13 18 13C20.7614 13 23 15.2386 23 18Z"
-                fill="white" />
-            </svg>
-          </div>
-          <div class="stngs-header-text">
-            <div class="stngs-header-title" data-i18n="stngs.title">?????????</div>
-            <div class="stngs-header-sub" data-i18n="stngs.sub">????????? ??????????</div>
-          </div>
-          <button class="modal-close" id="settings-close">
-            <svg viewBox="0 0 12 12" fill="none">
-              <path
-                d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z"
-                fill="white" />
-              <path
-                d="M1.06066 12C0.474874 12 5.66382e-09 11.5251 1.26493e-08 10.9393C1.60038e-08 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 1.27096e-07 10.9393 1.30451e-07C11.5251 1.37436e-07 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z"
-                fill="white" />
-            </svg>
-          </button>
-        </div>
-        <div class="stngs-body">
           <div class="stngs-sidebar">
+            <div class="stngs-brand">
+              <img class="stngs-brand-icon" src="../../assets/SettingsIconTitle.svg" width="32" height="32" alt="">
+              <div class="stngs-brand-text">
+                <div class="stngs-header-title" data-i18n="stngs.title">Настройки</div>
+                <div class="stngs-header-sub" data-i18n="stngs.sub">Все параметры клиента</div>
+              </div>
+            </div>
+            <label class="stngs-search">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="5.25" stroke="currentColor" stroke-width="1.6"/>
+                <path d="M11 11.2L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+              <input type="search" id="settings-search" data-i18n-ph="stngs.search" placeholder="Поиск в Настройках" autocomplete="off">
+            </label>
+
             <div class="be-tab active" data-settings-tab="appearance">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
                 <path
@@ -2140,7 +2178,15 @@
                 <path d="M7 3H9V5H7V3Z" fill="currentColor" />
                 <path d="M2 6H16V7H2V6Z" fill="currentColor" />
               </svg>
-              <span data-i18n="stngs.appearance">??????? ???</span>
+              <span data-i18n="stngs.appearance">Внешний вид клиента</span>
+            </div>
+            <div class="be-tab" data-settings-tab="connection">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+                <path d="M0 15C0 14.0572 0 13.5858 0.292893 13.2929C0.585786 13 1.05719 13 2 13C2.94281 13 3.41421 13 3.70711 13.2929C4 13.5858 4 14.0572 4 15C4 15.9428 4 16.4142 3.70711 16.7071C3.41421 17 2.94281 17 2 17C1.05719 17 0.585786 17 0.292893 16.7071C0 16.4142 0 15.9428 0 15Z" fill="currentColor"/>
+                <path d="M14 3C14 2.05719 14 1.58579 14.2929 1.29289C14.5858 1 15.0572 1 16 1C16.9428 1 17.4142 1 17.7071 1.29289C18 1.58579 18 2.05719 18 3V15C18 15.9428 18 16.4142 17.7071 16.7071C17.4142 17 16.9428 17 16 17C15.0572 17 14.5858 17 14.2929 16.7071C14 16.4142 14 15.9428 14 15V3Z" fill="currentColor"/>
+                <path d="M7 9C7 8.05719 7 7.58579 7.29289 7.29289C7.58579 7 8.05719 7 9 7C9.94281 7 10.4142 7 10.7071 7.29289C11 7.58579 11 8.05719 11 9V15C11 15.9428 11 16.4142 10.7071 16.7071C10.4142 17 9.94281 17 9 17C8.05719 17 7.58579 17 7.29289 16.7071C7 16.4142 7 15.9428 7 15V9Z" fill="currentColor"/>
+              </svg>
+              <span data-i18n="stngs.connection">Подключение и регион</span>
             </div>
             <div class="be-tab" data-settings-tab="launch">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -2148,7 +2194,7 @@
                   d="M4 0C1.79086 0 0 1.79086 0 4V14C0 16.2091 1.79086 18 4 18H14C16.2091 18 18 16.2091 18 14V4C18 1.79086 16.2091 0 14 0H4ZM4 5.61803V12.382C4 13.2756 4.72442 14 5.61803 14C5.86923 14 6.11697 13.9415 6.34164 13.8292L13.1056 10.4472C13.6537 10.1731 14 9.61287 14 9C14 8.38713 13.6537 7.82687 13.1056 7.55279L6.34164 4.17082C6.11697 4.05848 5.86923 4 5.61803 4C4.72442 4 4 4.72442 4 5.61803Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="stngs.launch">??????</span>
+              <span data-i18n="stngs.launch">Игра и запуск</span>
             </div>
             <div class="be-tab" data-settings-tab="mods">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -2157,7 +2203,7 @@
                 <path d="M13 16V18H12V16H13ZM14 15V14C14 13.4477 13.5523 13 13 13H12C11.4477 13 11 13.4477 11 14V15C11 15.5523 11.4477 16 12 16V18L11.8457 17.9961C10.3117 17.9184 9.08162 16.6883 9.00391 15.1543L9 15V14C9 12.3431 10.3431 11 12 11H13C14.6569 11 16 12.3431 16 14V15C16 16.6051 14.7394 17.9158 13.1543 17.9961L13 18V16C13.5523 16 14 15.5523 14 15Z" fill="currentColor"/>
                 <path d="M9 3C9 1.34315 10.3431 0 12 0H15C16.6569 0 18 1.34315 18 3V6C18 7.65685 16.6569 9 15 9H12C10.3431 9 9 7.65685 9 6V3Z" fill="currentColor"/>
               </svg>
-              <span data-i18n="stngs.mods">????</span>
+              <span data-i18n="stngs.mods">Моды и каталог</span>
             </div>
             <div class="be-tab" data-settings-tab="interface">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -2167,7 +2213,7 @@
                 <path d="M2 5H16V7H2V5Z" fill="currentColor" />
                 <path d="M6 7H8V16H6V7Z" fill="currentColor" />
               </svg>
-              <span data-i18n="stngs.interface">?????????</span>
+              <span data-i18n="stngs.interface">Интерфейс клиента</span>
             </div>
             <div class="be-tab" data-settings-tab="gamepad">
               <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -2200,13 +2246,14 @@
               </svg>
               <span data-i18n="stngs.agent">UAgent</span>
             </div>
+            <div class="stngs-nav-sep" aria-hidden="true"></div>
             <div class="be-tab" data-settings-tab="updates">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
                 <path fill-rule="evenodd" clip-rule="evenodd"
                   d="M4 0C1.79086 0 0 1.79086 0 4V14C0 16.2091 1.79086 18 4 18H14C16.2091 18 18 16.2091 18 14V4C18 1.79086 16.2091 0 14 0H4ZM9.06316 2H8.93666C8.34315 2 7.7803 2.2636 7.40031 2.71952L3.33965 7.59159C3.11971 7.85548 2.99926 8.18814 2.99926 8.53167C2.99926 9.34261 3.65665 10 4.46759 10H6.99926L6.99975 14.0002C6.99989 15.1047 7.89528 16 8.99975 16C10.1044 16 10.9999 15.1044 10.9998 13.9998L10.9993 10H13.5308C14.3418 10 14.9993 9.34257 14.9993 8.53158C14.9993 8.1881 14.8788 7.85549 14.659 7.5916L10.5997 2.71974C10.2197 2.26369 9.65677 2 9.06316 2Z"
                   fill="currentColor" />
               </svg>
-              <span class="stngs-tab-label" data-i18n="stngs.updates">??????????<span
+              <span class="stngs-tab-label" data-i18n="stngs.updates">Обновления клиента<span
                   class="stngs-tab-dot"></span></span>
             </div>
             <div class="be-tab" data-settings-tab="debug">
@@ -2219,42 +2266,64 @@
                   d="M15.3866 14.9069C15.1658 16.6739 13.6636 18 11.8828 18C11.3952 18 11 17.6048 11 17.1172L11 16.7423C11 16.3323 11.3323 16 11.7423 16C12.4681 16 13.0874 15.4753 13.2068 14.7594L13.9246 10.4524C13.9681 10.1913 14.194 10 14.4586 10C14.7576 10 15 9.75762 15 9.45862L15 8.54138C15 8.24238 14.7576 8 14.4586 8C14.194 8 13.9681 7.80867 13.9246 7.54762L13.2068 3.24057C13.0874 2.52469 12.4681 2 11.7423 2C11.3323 2 11 1.66765 11 1.25768L11 0.882782C11 0.395234 11.3952 -5.77407e-07 11.8828 -5.34784e-07C13.6636 -3.79099e-07 15.1658 1.32607 15.3866 3.09315L16 8L17 8C17.5523 8 18 8.44772 18 9C18 9.55228 17.5523 10 17 10L16 10L15.3866 14.9069Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="stngs.debug">???????</span>
+              <span data-i18n="stngs.debug">Функции разработчика</span>
+            </div>
+            <div class="be-tab" data-settings-tab="cream">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M0 2C0 0.89543 0.895431 0 2 0H11C12.1046 0 13 0.895431 13 2V13H2C0.89543 13 0 12.1046 0 11V2Z" fill="currentColor"/>
+                <path d="M13 13H16C17.1046 13 18 13.8954 18 15V16C18 17.1046 17.1046 18 16 18H15C13.8954 18 13 17.1046 13 16V13Z" fill="currentColor"/>
+              </svg>
+              <span>Project Cream</span>
             </div>
             <div class="be-tab" data-settings-tab="bug">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
                 <path d="M3 5H15C15.5523 5 16 4.55228 16 4V3C16 2.44772 16.4477 2 17 2C17.5523 2 18 2.44772 18 3V4C18 5.65685 16.6569 7 15 7V9H17C17.5523 9 18 9.44772 18 10C18 10.5523 17.5523 11 17 11H15V13C16.6569 13 18 14.3431 18 16V17C18 17.5523 17.5523 18 17 18C16.4477 18 16 17.5523 16 17V16C16 15.4477 15.5523 15 15 15C15 15.5523 14.5523 16 14 16H10.6667C10.2985 16 10 15.7015 10 15.3333V12C10 11.4477 9.55228 11 9 11C8.44772 11 8 11.4477 8 12V15.3333C8 15.7015 7.70152 16 7.33333 16H4C3.44772 16 3 15.5523 3 15C2.44772 15 2 15.4477 2 16V17C2 17.5523 1.55228 18 1 18C0.447715 18 0 17.5523 0 17V16C0 14.3431 1.34315 13 3 13V11H1C0.447715 11 0 10.5523 0 10C0 9.44772 0.447715 9 1 9H3V7C1.34315 7 0 5.65685 0 4V3C0 2.44772 0.447715 2 1 2C1.55228 2 2 2.44772 2 3V4C2 4.55228 2.44772 5 3 5Z" fill="currentColor"/>
                 <path d="M6 2C6 0.895431 6.89543 0 8 0H10C11.1046 0 12 0.895431 12 2V3C12 3.55228 11.5523 4 11 4H7C6.44772 4 6 3.55228 6 3V2Z" fill="currentColor"/>
               </svg>
-              <span>Отчёт о баге</span>
+              <span>Отчёт о багах</span>
             </div>
+            <div class="stngs-nav-sep" aria-hidden="true"></div>
             <div class="be-tab" data-settings-tab="about">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
                 <path fill-rule="evenodd" clip-rule="evenodd"
                   d="M0 4C0 1.79086 1.79086 0 4 0H14C16.2091 0 18 1.79086 18 4V14C18 16.2091 16.2091 18 14 18H4C1.79086 18 0 16.2091 0 14V4ZM9 5C8.44772 5 8 4.55228 8 4C8 3.44772 8.44772 3 9 3C9.55228 3 10 3.44772 10 4C10 4.55228 9.55228 5 9 5ZM10 14V8C10 7.44772 9.55228 7 9 7C8.44772 7 8 7.44772 8 8V14C8 14.5523 8.44772 15 9 15C9.55228 15 10 14.5523 10 14Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="stngs.about">? ????????</span>
+              <span data-i18n="stngs.about">Подробнее о клиенте</span>
             </div>
           </div>
+          <div class="form-shell-main">
+            <div class="form-shell-head">
+              <div class="form-shell-title" id="settings-section-title" data-i18n="stngs.appearance">Внешний вид клиента</div>
+          <button class="modal-close" id="settings-close">
+            <svg viewBox="0 0 12 12" fill="none">
+              <path
+                d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z"
+                fill="white" />
+              <path
+                d="M1.06066 12C0.474874 12 5.66382e-09 11.5251 1.26493e-08 10.9393C1.60038e-08 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 1.27096e-07 10.9393 1.30451e-07C11.5251 1.37436e-07 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z"
+                fill="white" />
+            </svg>
+          </button>
+            </div>
           <div class="stngs-content">
 
             <!-- ??????? ??? -->
             <div class="stngs-panel active" data-settings-panel="appearance">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.appearance">??????? ???</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.appearance">Внешний вид клиента</div>
                   <div class="stngs-panel-sub" data-i18n="stngs.appearance.sub">?????, ???????? ? ?????????? ????????
                   </div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.accentGroup">???? ???????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.accentGroup">Цвет акцента</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.accentLabel">???? ?????????</span>
+                    <span data-i18n="stngs.accentLabel">Цвет выделения</span>
                     <div class="stngs-setting-hint" data-i18n="stngs.accentHint">???????????? ? ???????, ???????
                       ???????? ? ???????? ?????????</div>
                   </div>
@@ -2309,16 +2378,22 @@
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.behaviorGroup">?????????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.behaviorGroup">Поведение</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.animations">???????? ??????????</span>
-                    <div class="stngs-setting-hint" data-i18n="stngs.animationsHint">??????? ???????? ????? ????????? ?
-                      ????????? ?????????</div>
+                    <span data-i18n="stngs.animations">Анимации интерфейса</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.animationsHint">Плавные переходы между вкладками и появление элементов</div>
                   </div>
                   <label class="toggle"><input type="checkbox" id="setting-animations" checked><span
                       class="toggle-track"></span></label>
+                </div>
+                <div class="stngs-setting-row">
+                  <div class="stngs-setting-label">
+                    <span data-i18n="stngs.newYear">Новогодний режим</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.newYearHint">Скоро Новый год. Добавьте немного волшебства в Undefined Client!</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="setting-new-year"><span class="toggle-track"></span></label>
                 </div>
               </div>
                 <div class="stngs-group">
@@ -2365,11 +2440,47 @@
             </div>
 
             <!-- ?????? -->
+            <div class="stngs-panel" data-settings-panel="connection">
+              <div class="stngs-panel-header">
+                <div class="stngs-panel-texts">
+                  <div class="stngs-panel-title" data-i18n="stngs.connection">Подключение и регион</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.connection.sub">Маршрут к сервисам Undefined</div>
+                </div>
+              </div>
+              <div class="stngs-group">
+                <div class="stngs-group-head">
+                  <div class="stngs-group-title" data-i18n="stngs.connectionGroup">Маршрут</div>
+                </div>
+                <div class="stngs-setting-row">
+                  <div class="stngs-setting-label">
+                    <span data-i18n="stngs.connectionRoute">Подключение к uprojects.site</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.connectionHint">Россия идёт напрямую на московский сервер. Европа — через eu.uprojects.site. Выбор сохраняется и не зависит от VPN.</div>
+                    <div class="stngs-setting-hint" id="setting-route-ping">Москва — · Европа —</div>
+                  </div>
+                  <div class="stngs-select-wrap">
+                    <select class="stngs-select-hidden" id="setting-connection-route">
+                      <option value="ru" data-i18n="stngs.connectionRu">Через Россию</option>
+                      <option value="eu" data-i18n="stngs.connectionEu">Через Европу</option>
+                    </select>
+                    <button type="button" class="stngs-select-btn">
+                      <span class="stngs-select-value">Через Россию</span>
+                      <svg class="stngs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none">
+                        <path d="M2 4L6 8L10 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                    <div class="stngs-select-menu">
+                      <div class="stngs-select-opt" data-value="ru" data-i18n="stngs.connectionRu">Через Россию</div>
+                      <div class="stngs-select-opt" data-value="eu" data-i18n="stngs.connectionEu">Через Европу</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="stngs-panel" data-settings-panel="launch">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.launch">??????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.launch.sub">??????? ? ????????? ??? ??????? ????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.launch">Игра и запуск</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.launch.sub">Ресурсы и поведение при запуске игры</div>
                 </div>
               </div>
               <div class="stngs-group">
@@ -2413,11 +2524,11 @@
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.resourcesGroup">???????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.resourcesGroup">Ресурсы</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.ram">??????????? ??????</span>
+                    <span data-i18n="stngs.ram">Оперативная память</span>
                     <div class="stngs-setting-hint" data-i18n="stngs.ramHint">?? ?????????, ???? ? ?????? ?? ???????
                       ????</div>
                   </div>
@@ -2443,34 +2554,32 @@
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.launchBehaviorGroup">????????? ??? ???????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.launchBehaviorGroup">Поведение при запуске</div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.closeAfterLaunch">????????? ??????? ????? ???????
-                  </div>
+                  <div class="stngs-setting-label" data-i18n="stngs.closeAfterLaunch">Закрывать лаунчер после запуска</div>
                   <label class="toggle"><input type="checkbox" id="setting-close-after-launch"><span
                       class="toggle-track"></span></label>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.minimizeOnLaunch">??????????? ??????? ??? ???????
-                  </div>
+                  <div class="stngs-setting-label" data-i18n="stngs.minimizeOnLaunch">Сворачивать лаунчер при запуске</div>
                   <label class="toggle"><input type="checkbox" id="setting-minimize-on-launch"><span
                       class="toggle-track"></span></label>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.showConsole">?????????? ??????? ??? ???????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.showConsole">Показывать консоль при запуске</div>
                   <label class="toggle"><input type="checkbox" id="setting-show-console"><span
                       class="toggle-track"></span></label>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.keepOpen">????????? ??????? ???????? ? ????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.keepOpen">Оставлять лаунчер открытым в игре</div>
                   <label class="toggle"><input type="checkbox" id="setting-keep-open"><span
                       class="toggle-track"></span></label>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.integrationsGroup">??????????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.integrationsGroup">Интеграции</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
@@ -2488,19 +2597,18 @@
             <div class="stngs-panel" data-settings-panel="mods">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.mods">????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.mods.sub">??????? ????? ? ????????? ??? ?????????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.mods">Моды и каталог</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.mods.sub">Каталог модов и поведение при установке</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.catalogGroup">???????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.catalogGroup">Каталог</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.pageSize">??????????? ?? ????????</span>
-                    <div class="stngs-setting-hint" data-i18n="stngs.pageSizeHint">?????????? ????? ? ???????? ?? ??????
-                      ????????? ????</div>
+                    <span data-i18n="stngs.pageSize">Результатов на странице</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.pageSizeHint">Количество модов в каталоге до кнопки «Показать ещё»</div>
                   </div>
                   <div class="stngs-select-wrap" data-select-target="setting-mods-page-size">
                     <select class="stngs-select-hidden" id="setting-mods-page-size">
@@ -2523,7 +2631,7 @@
                   </div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.autoUpdateMods">????????????? ????????? ????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.autoUpdateMods">Автоматически обновлять моды</div>
                   <label class="toggle"><input type="checkbox" id="setting-auto-update-mods"><span
                       class="toggle-track"></span></label>
                 </div>
@@ -2534,16 +2642,16 @@
             <div class="stngs-panel" data-settings-panel="interface">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.interface">?????????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.interface.sub">???? ? ?????? ????????? ????????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.interface">Интерфейс клиента</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.interface.sub">Язык и размер элементов лаунчера</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.langGroup">???? ? ??????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.langGroup">Язык и размер</div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.language">???? ??????????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.language">Язык интерфейса</div>
                   <div class="stngs-select-wrap" data-select-target="setting-language">
                     <select class="stngs-select-hidden" id="setting-language">
                       <option value="ru">&#1056;&#1091;&#1089;&#1089;&#1082;&#1080;&#1081;</option>
@@ -2585,9 +2693,8 @@
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.uiScale">??????? ??????????</span>
-                    <div class="stngs-setting-hint" data-i18n="stngs.uiScaleHint">?????? ?????? ? ????????? ?? ?????????
-                      ????????</div>
+                    <span data-i18n="stngs.uiScale">Масштаб интерфейса</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.uiScaleHint">Размер текста и элементов на страницах лаунчера</div>
                   </div>
                   <div class="stngs-scale-control">
                     <div class="stngs-scale-segments" id="setting-ui-scale-segments" role="radiogroup"
@@ -2706,7 +2813,7 @@
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.agentGroup">?????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.agentGroup">Агент</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
@@ -2760,23 +2867,23 @@
             <div class="stngs-panel" data-settings-panel="updates">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.updates">??????????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.updates.sub">???????? ????? ?????? ????????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.updates">Обновления клиента</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.updates.sub">Проверка новых версий лаунчера</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.launcherVersionGroup">?????? ????????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.launcherVersionGroup">Версия лаунчера</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.checkUpdates">???????? ??????????</span>
+                    <span data-i18n="stngs.checkUpdates">Проверка обновлений</span>
                     <div class="stngs-update-status" id="settings-update-status">?</div>
                   </div>
-                  <button class="stngs-update-btn" id="settings-update-btn" data-i18n="btn.check">?????????</button>
+                  <button class="stngs-update-btn" id="settings-update-btn" data-i18n="btn.check">Проверить</button>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.checkOnStart">????????? ??? ???????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.checkOnStart">Обновлять при запуске</div>
                   <label class="toggle"><input type="checkbox" id="setting-check-updates-start" checked><span
                       class="toggle-track"></span></label>
                 </div>
@@ -2787,17 +2894,17 @@
             <div class="stngs-panel" data-settings-panel="debug">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.debug">???????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.debug.sub">?????????? ?????? ??????? ??????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.debug">Функции разработчика</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.debug.sub">Телеметрия движка вьювера скинов</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.debugViewerGroup">?????? ??????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.debugViewerGroup">Вьювер скинов</div>
                 </div>
                 <div class="stngs-setting-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.debugViewerOverlay">?????????? ?????? ???????</span>
+                    <span data-i18n="stngs.debugViewerOverlay">Показывать панель отладки</span>
                     <div class="stngs-setting-hint" data-i18n="stngs.debugViewerOverlayHint">?????????? Mine3D Embedded
                       ? ?????????? ??????? ?????</div>
                   </div>
@@ -2806,21 +2913,49 @@
                 </div>
                 <div class="stngs-setting-row stngs-link-row">
                   <div class="stngs-setting-label">
-                    <span data-i18n="stngs.debugResetDefaults">??????? ?? ?????????</span>
-                    <div class="stngs-setting-hint" data-i18n="stngs.debugResetDefaultsHint">???????? ??? ????? ???????
-                      ?????? ? ????????? ?? ?????????</div>
+                    <span data-i18n="stngs.debugResetDefaults">Вернуть по умолчанию</span>
+                    <div class="stngs-setting-hint" data-i18n="stngs.debugResetDefaultsHint">Сбросить все опции отладки движка к значениям по умолчанию</div>
                   </div>
                   <button type="button" class="stngs-btn sm" id="setting-skin-viewer-debug-reset"
-                    data-i18n="stngs.debugResetDefaultsBtn">????????</button>
+                    data-i18n="stngs.debugResetDefaultsBtn">Сбросить</button>
                 </div>
               </div>
               <div id="skin-debug-options-root"></div>
             </div>
 
+            <div class="stngs-panel" data-settings-panel="cream">
+              <div class="stngs-panel-header">
+                <div class="stngs-panel-texts">
+                  <div class="stngs-panel-title">Project Cream</div>
+                  <div class="stngs-panel-sub">Инструменты разработчика и приветствие этой версии</div>
+                </div>
+              </div>
+              <div class="stngs-group">
+                <div class="stngs-group-head">
+                  <div class="stngs-group-title">Project Cream</div>
+                </div>
+                <div class="stngs-setting-row">
+                  <div class="stngs-setting-label">
+                    <span>Включить DevTools</span>
+                    <div class="stngs-setting-hint">Панель исследования открывается по F12 только когда опция включена</div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" id="setting-cream-devtools"><span
+                      class="toggle-track"></span></label>
+                </div>
+                <div class="stngs-setting-row stngs-link-row">
+                  <div class="stngs-setting-label">
+                    <span>Приветствие Project Cream</span>
+                    <div class="stngs-setting-hint">Повторно показать анимацию «Добро пожаловать в Project Cream»</div>
+                  </div>
+                  <button type="button" class="stngs-btn sm" id="setting-cream-replay">Повторить</button>
+                </div>
+              </div>
+            </div>
+
             <div class="stngs-panel" data-settings-panel="bug">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title">Отчёт о баге</div>
+                  <div class="stngs-panel-title">Отчёт о багах</div>
                   <div class="stngs-panel-sub">Карточка появится в баг-трекере на сайте. Голоса и обсуждение — там же.</div>
                 </div>
               </div>
@@ -2888,49 +3023,49 @@
             <div class="stngs-panel" data-settings-panel="about">
               <div class="stngs-panel-header">
                 <div class="stngs-panel-texts">
-                  <div class="stngs-panel-title" data-i18n="stngs.about">? ????????</div>
-                  <div class="stngs-panel-sub" data-i18n="stngs.about.sub">?????????? ? ?????????? ? ??????</div>
+                  <div class="stngs-panel-title" data-i18n="stngs.about">Подробнее о клиенте</div>
+                  <div class="stngs-panel-sub" data-i18n="stngs.about.sub">Информация о приложении и ссылки</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.appGroup">??????????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.appGroup">Приложение</div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.appName">????????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.appName">Название</div>
                   <div class="stngs-setting-value">Undefined Client</div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.appVersion">??????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.appVersion">Версия</div>
                   <div class="stngs-setting-value" id="settings-about-version">?</div>
                 </div>
                 <div class="stngs-setting-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.appLicense">????????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.appLicense">Лицензия</div>
                   <div class="stngs-setting-value">GPL-3.0</div>
                 </div>
               </div>
               <div class="stngs-group">
                 <div class="stngs-group-head">
-                  <div class="stngs-group-title" data-i18n="stngs.linksGroup">??????</div>
+                  <div class="stngs-group-title" data-i18n="stngs.linksGroup">Ссылки</div>
                 </div>
                 <div class="stngs-setting-row stngs-link-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.releases">?????? ? ??????? ?????????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.releases">Релизы и история изменений</div>
                   <button class="stngs-btn sm" id="settings-about-releases" data-i18n="stngs.openGitHub">???????
                     GitHub</button>
                 </div>
                 <div class="stngs-setting-row stngs-link-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.community">?????????? ? ?????????</div>
+                  <div class="stngs-setting-label" data-i18n="stngs.community">Сообщество и поддержка</div>
                   <button class="stngs-btn sm" id="settings-about-tg">Telegram</button>
                 </div>
                 <div class="stngs-setting-row stngs-link-row">
-                  <div class="stngs-setting-label" data-i18n="stngs.copySysInfo">??????????? ?????????? ? ???????</div>
-                  <button class="stngs-btn sm" id="settings-about-copy" data-i18n="btn.copy">??????????</button>
+                  <div class="stngs-setting-label" data-i18n="stngs.copySysInfo">Скопировать информацию о системе</div>
+                  <button class="stngs-btn sm" id="settings-about-copy" data-i18n="btn.copy">Копировать</button>
                 </div>
               </div>
             </div>
 
           </div>
-        </div>
+          </div>
       </div>
     </div>
 
@@ -3051,7 +3186,9 @@
     <!-- ===== MODAL: Build create/edit ===== -->
     <div id="modal-build" class="modal-overlay hidden">
       <div class="modal-window xl" id="build-editor">
-        <div class="build-editor-header">
+        <div class="build-editor-body">
+          <div class="build-editor-sidebar">
+            <div class="stngs-brand">
           <div class="modal-header">
             <div class="modal-header-icon">
               <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
@@ -3069,26 +3206,23 @@
               <div class="modal-header-sub" id="modal-build-sub">???????? ???? ?????? Minecraft</div>
             </div>
           </div>
-          <button class="modal-close" id="modal-build-close">
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-              <path
-                d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z"
-                fill="currentColor" />
-              <path
-                d="M1.06066 12C0.474874 12 5.66382e-09 11.5251 1.26493e-08 10.9393C1.60038e-08 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 1.27096e-07 10.9393 1.30451e-07C11.5251 1.37436e-07 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z"
-                fill="currentColor" />
-            </svg>
-          </button>
-        </div>
-        <div class="build-editor-body">
-          <div class="build-editor-sidebar">
+            </div>
+
+            <label class="stngs-search">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="5.25" stroke="currentColor" stroke-width="1.6"/>
+                <path d="M11 11.2L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+              <input type="search" id="build-editor-search" data-i18n-ph="be.search" placeholder="Поиск в сборке" autocomplete="off">
+            </label>
+            <div class="form-shell-nav">
             <div class="be-tab active" data-be-tab="general">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
                 <path
                   d="M0 7.62426C0 7.22755 0.171252 6.85015 0.469807 6.58892L7.43446 0.494846C7.79904 0.175836 8.26702 0 8.75147 0H9.24853C9.73298 0 10.201 0.175836 10.5655 0.494847L17.5302 6.58892C17.8287 6.85015 18 7.22755 18 7.62426C18 8.38406 17.3841 9 16.6243 9H16V16C16 17.1046 15.1046 18 14 18H11V14C11 13.4477 10.5523 13 10 13H8C7.44772 13 7 13.4477 7 14V18H4C2.89543 18 2 17.1046 2 16V9H1.37574C0.615938 9 0 8.38406 0 7.62426Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabGeneral">????????</span>
+              <span data-i18n="be.tabGeneral">Основные</span>
             </div>
             <div class="be-tab" data-be-tab="mods">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -3118,7 +3252,7 @@
                   d="M11 9C11 10.1046 10.1046 11 9 11C7.89543 11 7 10.1046 7 9C7 7.89543 7.89543 7 9 7C10.1046 7 11 7.89543 11 9Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabMods">????</span>
+              <span data-i18n="be.tabMods">Моды</span>
             </div>
             <div class="be-tab" data-be-tab="resourcepacks">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -3128,7 +3262,7 @@
                 <path d="M16 0C17.1046 4.82823e-08 18 0.895431 18 2V9H9V8.74206e-08L16 0Z" fill="currentColor" />
                 <path d="M9 9V18H2C0.89543 18 -4.82823e-08 17.1046 0 16L3.05983e-07 9H9Z" fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabTextures">????????</span>
+              <span data-i18n="be.tabTextures">Текстуры</span>
             </div>
             <div class="be-tab" data-be-tab="shaders">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -3136,7 +3270,7 @@
                 <path d="M1 14V4L9 8V18L1 14Z" fill="currentColor" fill-opacity="0.5" />
                 <path d="M17 14V4L9 8V18L17 14Z" fill="currentColor" fill-opacity="0.75" />
               </svg>
-              <span data-i18n="be.tabShaders">???????</span>
+              <span data-i18n="be.tabShaders">Шейдеры</span>
             </div>
             <div class="be-tab" data-be-tab="datapacks">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -3160,7 +3294,7 @@
                   d="M11 11C11 9.89543 10.1046 9 9 9C7.89543 9 7 9.89543 7 11C7 12.1046 7.89543 13 9 13V15C6.79086 15 5 13.2091 5 11C5 8.79086 6.79086 7 9 7C11.2091 7 13 8.79086 13 11C13 13.2091 11.2091 15 9 15V13C10.1046 13 11 12.1046 11 11Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabScreenshots">?????????</span>
+              <span data-i18n="be.tabScreenshots">Скриншоты</span>
             </div>
             <div class="be-tab" data-be-tab="worlds">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -3177,7 +3311,7 @@
                   d="M7 5.5C7 6.32843 6.32843 7 5.5 7C4.67157 7 4 6.32843 4 5.5C4 4.67157 4.67157 4 5.5 4C6.32843 4 7 4.67157 7 5.5Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabWorlds">????</span>
+              <span data-i18n="be.tabWorlds">Миры</span>
             </div>
             <div class="be-tab" data-be-tab="tech">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -3194,42 +3328,53 @@
                   d="M12 9C12 8.44772 12.4477 8 13 8C13.5523 8 14 8.44772 14 9C14 9.55228 13.5523 10 13 10C12.4477 10 12 9.55228 12 9Z"
                   fill="currentColor" />
               </svg>
-              <span data-i18n="be.tabTech">???????????</span>
+              <span data-i18n="be.tabTech">Технические</span>
             </div>
           </div>
+          </div>
+          <div class="form-shell-main">
+            <div class="form-shell-head">
+              <div class="form-shell-title" id="build-section-title"></div>
+          <button class="modal-close" id="modal-build-close">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+              <path
+                d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z"
+                fill="currentColor" />
+              <path
+                d="M1.06066 12C0.474874 12 5.66382e-09 11.5251 1.26493e-08 10.9393C1.60038e-08 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 1.27096e-07 10.9393 1.30451e-07C11.5251 1.37436e-07 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z"
+                fill="currentColor" />
+            </svg>
+          </button>
+            </div>
           <div class="build-editor-content">
             <!-- General -->
             <div class="be-panel active" data-be-panel="general">
-              <div class="be-panel-title" data-i18n="be.generalTitle">???????? ?????????</div>
+              <div class="be-panel-title" data-i18n="be.generalTitle">Основные настройки</div>
               <div class="be-field">
-                <label data-i18n="be.name">???????? ??????</label>
+                <label data-i18n="be.name">Название сборки</label>
                 <input type="text" id="modal-build-name" placeholder="" data-i18n-ph="be.namePlaceholder">
               </div>
               <div class="be-row">
                 <div class="be-field" style="flex:1;">
-                  <label data-i18n="be.gameVersion">?????? ????</label>
+                  <label data-i18n="be.gameVersion">Версия игры</label>
                   <div class="stngs-select-wrap be-select-wrap">
                     <select class="stngs-select-hidden" id="modal-build-version">
-                      <option value="latest_release" data-i18n="be.latestRelease">????????? ?????</option>
-                      <option value="latest_snapshot" data-i18n="be.latestSnapshot">????????? ???????</option>
+                      <option value="latest_snapshot" data-i18n="be.latestSnapshot">Последний снапшот</option>
                     </select>
                     <button type="button" class="stngs-select-btn">
-                      <span class="stngs-select-value">????????? ?????</span>
+                      <span class="stngs-select-value"></span>
                       <svg class="stngs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none">
                         <path d="M2 4L6 8L10 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
                           stroke-linejoin="round" />
                       </svg>
                     </button>
                     <div class="stngs-select-menu select-scroll-menu" id="modal-build-version-menu">
-                      <div class="stngs-select-opt" data-value="latest_release" data-i18n="be.latestRelease">?????????
-                        ?????</div>
-                      <div class="stngs-select-opt" data-value="latest_snapshot" data-i18n="be.latestSnapshot">?????????
-                        ???????</div>
+                      <div class="stngs-select-opt" data-value="latest_snapshot" data-i18n="be.latestSnapshot">Последний снапшот</div>
                     </div>
                   </div>
                 </div>
                 <div class="be-field" style="flex:1;">
-                  <label data-i18n="be.loader">?????????</label>
+                  <label data-i18n="be.loader">Загрузчик</label>
                   <div class="stngs-select-wrap be-select-wrap">
                     <select class="stngs-select-hidden" id="modal-build-loader">
                       <option value="vanilla">Vanilla</option>
@@ -3255,7 +3400,7 @@
                   </div>
                 </div>
                 <div class="be-field" id="modal-build-loader-ver-field" style="flex:1;">
-                  <label data-i18n="be.loaderVersion">?????? ??????????</label>
+                  <label data-i18n="be.loaderVersion">Версия загрузчика</label>
                   <div class="stngs-select-wrap be-select-wrap">
                     <select class="stngs-select-hidden" id="modal-build-loader-ver"></select>
                     <button type="button" class="stngs-select-btn">
@@ -3284,14 +3429,14 @@
                 </div>
               </div>
               <div class="be-field">
-                <label data-i18n="be.icon">??????</label>
+                <label data-i18n="be.icon">Иконка</label>
                 <div class="be-icon-picker">
                   <div id="modal-build-icon-preview" class="be-icon-preview"></div>
                   <div class="be-icon-grid" id="modal-build-icon-grid"></div>
                   <label class="be-icon-upload">
                     <input type="file" id="modal-build-icon-input" accept="image/png,image/jpeg,image/webp"
                       style="display:none;">
-                    <span class="be-icon-upload-btn" data-i18n="be.customIcon">???? ??????</span>
+                    <span class="be-icon-upload-btn" data-i18n="be.customIcon">Своя иконка</span>
                   </label>
                 </div>
               </div>
@@ -3299,7 +3444,7 @@
             <!-- Mods -->
             <div class="be-panel" data-be-panel="mods">
               <div class="be-panel-title-row">
-                <div class="be-panel-title" data-i18n="be.tabMods">????</div>
+                <div class="be-panel-title" data-i18n="be.tabMods">Моды</div>
                 <div class="be-panel-actions">
                   <button type="button" class="be-add-btn be-scan-btn" data-panel="mods">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -3307,7 +3452,7 @@
                       <circle cx="11" cy="11" r="8" />
                       <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
-                    <span data-i18n="btn.scan">???????????</span>
+                    <span data-i18n="btn.scan">Сканировать</span>
                   </button>
                   <button type="button" class="be-add-btn" id="be-mods-add">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -3315,18 +3460,18 @@
                       <line x1="12" y1="5" x2="12" y2="19" />
                       <line x1="5" y1="12" x2="19" y2="12" />
                     </svg>
-                    <span data-i18n="btn.installMod">?????????? ???</span>
+                    <span data-i18n="btn.installMod">Установить мод</span>
                   </button>
                 </div>
               </div>
               <div class="be-file-list" id="be-mods-list">
-                <div class="be-file-empty" data-i18n="be.noMods">??? ?????</div>
+                <div class="be-file-empty" data-i18n="be.noMods">Нет модов</div>
               </div>
             </div>
             <!-- Resource Packs -->
             <div class="be-panel" data-be-panel="resourcepacks">
               <div class="be-panel-title-row">
-                <div class="be-panel-title" data-i18n="be.tabTextures">????????</div>
+                <div class="be-panel-title" data-i18n="be.tabTextures">Текстуры</div>
                 <div class="be-panel-actions">
                   <button type="button" class="be-add-btn be-scan-btn" data-panel="resourcepacks">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -3334,7 +3479,7 @@
                       <circle cx="11" cy="11" r="8" />
                       <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
-                    <span data-i18n="btn.scan">???????????</span>
+                    <span data-i18n="btn.scan">Сканировать</span>
                   </button>
                   <button type="button" class="be-add-btn" id="be-rp-add">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -3347,13 +3492,13 @@
                 </div>
               </div>
               <div class="be-file-list" id="be-rp-list">
-                <div class="be-file-empty" data-i18n="be.noTextures">??? ???????</div>
+                <div class="be-file-empty" data-i18n="be.noTextures">Нет текстур</div>
               </div>
             </div>
             <!-- Shaders -->
             <div class="be-panel" data-be-panel="shaders">
               <div class="be-panel-title-row">
-                <div class="be-panel-title" data-i18n="be.tabShaders">???????</div>
+                <div class="be-panel-title" data-i18n="be.tabShaders">Шейдеры</div>
                 <div class="be-panel-actions">
                   <button type="button" class="be-add-btn be-scan-btn" data-panel="shaders">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -3361,7 +3506,7 @@
                       <circle cx="11" cy="11" r="8" />
                       <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
-                    <span data-i18n="btn.scan">???????????</span>
+                    <span data-i18n="btn.scan">Сканировать</span>
                   </button>
                   <button type="button" class="be-add-btn" id="be-shaders-add">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -3374,7 +3519,7 @@
                 </div>
               </div>
               <div class="be-file-list" id="be-shaders-list">
-                <div class="be-file-empty" data-i18n="be.noShaders">??? ????????</div>
+                <div class="be-file-empty" data-i18n="be.noShaders">Нет шейдеров</div>
               </div>
             </div>
             <!-- Data Packs -->
@@ -3388,7 +3533,7 @@
                       <circle cx="11" cy="11" r="8" />
                       <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
-                    <span data-i18n="btn.scan">???????????</span>
+                    <span data-i18n="btn.scan">Сканировать</span>
                   </button>
                   <button type="button" class="be-add-btn" id="be-dp-add">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -3407,7 +3552,7 @@
             <!-- Screenshots -->
             <div class="be-panel" data-be-panel="screenshots">
               <div class="be-panel-title-row">
-                <div class="be-panel-title" data-i18n="be.tabScreenshots">?????????</div>
+                <div class="be-panel-title" data-i18n="be.tabScreenshots">Скриншоты</div>
                 <div class="be-panel-actions">
                   <span class="be-sel-count" id="be-screenshots-count"></span>
                   <button type="button" class="be-add-btn be-media-btn" id="be-screenshots-refresh">
@@ -3416,7 +3561,7 @@
                       <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
                       <path d="M21 3v5h-5" />
                     </svg>
-                    <span data-i18n="be.refresh">????????</span>
+                    <span data-i18n="be.refresh">Обновить</span>
                   </button>
                   <button type="button" class="be-add-btn be-media-btn" id="be-screenshots-save">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -3425,25 +3570,25 @@
                       <path d="M12 11v6" />
                       <path d="m9 14 3 3 3-3" />
                     </svg>
-                    <span data-i18n="be.saveToFolder">????????? ? ?????</span>
+                    <span data-i18n="be.saveToFolder">Сохранить в папку</span>
                   </button>
                   <button type="button" class="be-add-btn be-media-btn danger" id="be-screenshots-delete">
                     <svg width="14" height="14" viewBox="0 0 12 12" fill="none">
                       <path d="M1.5 3h9M4.5 1.5h3M2 3v7.5a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V3M5 4.5v4.5M7 4.5v4.5"
                         stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
                     </svg>
-                    <span data-i18n="be.deleteSelected">??????? ?????????</span>
+                    <span data-i18n="be.deleteSelected">Удалить выбранное</span>
                   </button>
                 </div>
               </div>
               <div class="be-shots-grid" id="be-screenshots-grid">
-                <div class="be-file-empty" data-i18n="be.screenshotsEmpty">?????????? ???? ???</div>
+                <div class="be-file-empty" data-i18n="be.screenshotsEmpty">Скриншотов пока нет — сделайте снимок в игре (F2)</div>
               </div>
             </div>
             <!-- Worlds -->
             <div class="be-panel" data-be-panel="worlds">
               <div class="be-panel-title-row">
-                <div class="be-panel-title" data-i18n="be.tabWorlds">????</div>
+                <div class="be-panel-title" data-i18n="be.tabWorlds">Миры</div>
                 <div class="be-panel-actions">
                   <span class="be-sel-count" id="be-worlds-count"></span>
                   <button class="be-add-btn be-media-btn" id="be-worlds-refresh">
@@ -3452,7 +3597,7 @@
                       <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
                       <path d="M21 3v5h-5" />
                     </svg>
-                    <span data-i18n="be.refresh">????????</span>
+                    <span data-i18n="be.refresh">Обновить</span>
                   </button>
                   <button class="be-add-btn be-media-btn" id="be-worlds-save">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -3461,24 +3606,24 @@
                       <path d="M12 11v6" />
                       <path d="m9 14 3 3 3-3" />
                     </svg>
-                    <span data-i18n="be.saveToFolder">????????? ? ?????</span>
+                    <span data-i18n="be.saveToFolder">Сохранить в папку</span>
                   </button>
                   <button class="be-add-btn be-media-btn danger" id="be-worlds-delete">
                     <svg width="14" height="14" viewBox="0 0 12 12" fill="none">
                       <path d="M1.5 3h9M4.5 1.5h3M2 3v7.5a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V3M5 4.5v4.5M7 4.5v4.5"
                         stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
                     </svg>
-                    <span data-i18n="be.deleteSelected">??????? ?????????</span>
+                    <span data-i18n="be.deleteSelected">Удалить выбранное</span>
                   </button>
                 </div>
               </div>
               <div class="be-media-list" id="be-worlds-grid">
-                <div class="be-file-empty" data-i18n="be.worldsEmpty">????? ???? ???</div>
+                <div class="be-file-empty" data-i18n="be.worldsEmpty">Миров пока нет — создайте мир в игре</div>
               </div>
             </div>
             <!-- Tech -->
             <div class="be-panel" data-be-panel="tech">
-              <div class="be-panel-title" data-i18n="be.techTitle">??????????? ?????????</div>
+              <div class="be-panel-title" data-i18n="be.techTitle">Технические настройки</div>
               <div class="be-field win-only hidden" id="be-instance-path-row">
                 <label data-i18n="paths.instancePath">Папка сборки</label>
                 <div class="be-java-row">
@@ -3507,17 +3652,17 @@
               </div>
               <div class="be-row">
                 <div class="be-field" style="flex:1;">
-                  <label data-i18n="be.winW">?????? ????</label>
+                  <label data-i18n="be.winW">Ширина окна</label>
                   <input type="number" id="modal-build-win-w" placeholder="854" min="400" max="7680" step="1">
                 </div>
                 <div class="be-field" style="flex:1;">
-                  <label data-i18n="be.winH">?????? ????</label>
+                  <label data-i18n="be.winH">Высота окна</label>
                   <input type="number" id="modal-build-win-h" placeholder="480" min="300" max="4320" step="1">
                 </div>
               </div>
               <label class="be-checkbox">
                 <input type="checkbox" id="modal-build-fullscreen">
-                <span data-i18n="be.fullscreen">?????? ?????</span>
+                <span data-i18n="be.fullscreen">Полный экран</span>
               </label>
               <div class="be-field">
                 <label data-i18n="be.javaPath">???? ? Java</label>
@@ -3534,14 +3679,14 @@
                     </svg>
                   </button>
                   <div class="stngs-select-menu select-scroll-menu" id="modal-build-java-menu">
-                    <div class="stngs-select-opt" data-value="" data-i18n="be.javaAuto">????</div>
+                    <div class="stngs-select-opt" data-value="" data-i18n="be.javaAuto">Авто (рекомендуемая)</div>
                     <div class="stngs-select-opt" data-value="__custom" data-i18n="be.javaCustom">???? ????...</div>
                   </div>
                 </div>
                 <div class="be-java-row hidden" id="be-java-custom-row">
                   <input type="text" id="modal-build-java-path" data-i18n-ph="be.javaPlaceholder"
                     placeholder="java (?? PATH)">
-                  <button class="be-java-browse" id="be-java-browse" data-i18n="btn.browse">?????</button>
+                  <button class="be-java-browse" id="be-java-browse" data-i18n="btn.browse">Обзор</button>
                 </div>
                 <div class="be-java-hint hidden" id="be-java-hint">
                   <span class="be-java-hint-dot"></span>
@@ -3556,8 +3701,9 @@
             <img src="../../assets/icons/openFolder.svg" width="14" height="14" alt="" aria-hidden="true">
             <span data-i18n="btn.openFolder">Открыть папку сборки</span>
           </button>
-          <button class="stngs-btn ghost" id="build-form-cancel" data-i18n="btn.cancel">??????</button>
-          <button class="stngs-btn primary" id="build-form-submit" data-i18n="btn.create">???????</button>
+          <button class="stngs-btn ghost" id="build-form-cancel" data-i18n="btn.cancel">Отмена</button>
+          <button class="stngs-btn primary" id="build-form-submit" data-i18n="btn.create">Создать</button>
+        </div>
         </div>
       </div>
     </div>
@@ -3592,13 +3738,13 @@
         </div>
         <div class="be-shot-viewer__actions">
           <button type="button" class="be-add-btn be-media-btn" id="be-shot-viewer-copy"
-            data-i18n="be.shotCopy">?????????</button>
+            data-i18n="be.shotCopy">Копировать</button>
           <button type="button" class="be-add-btn be-media-btn" id="be-shot-viewer-save"
-            data-i18n="be.shotExport">????????</button>
+            data-i18n="be.shotExport">Выгрузить</button>
           <button type="button" class="be-add-btn be-media-btn danger" id="be-shot-viewer-delete"
-            data-i18n="be.shotDelete">???????</button>
+            data-i18n="be.shotDelete">Удалить</button>
           <button type="button" class="be-add-btn be-media-btn" id="be-shot-viewer-close"
-            data-i18n="btn.close">???????</button>
+            data-i18n="btn.close">Закрыть</button>
         </div>
       </div>
     </div>
@@ -3670,8 +3816,8 @@
             </svg>
           </div>
           <div class="modal-header-text">
-            <div class="modal-header-title" id="modal-server-title" data-i18n="srv.newTitle">????? ??????</div>
-            <div class="modal-header-sub" id="modal-server-sub" data-i18n="srv.newSub">???????? ?????? ? ?????????</div>
+            <div class="modal-header-title" id="modal-server-title" data-i18n="srv.newTitle">Новый сервер</div>
+            <div class="modal-header-sub" id="modal-server-sub" data-i18n="srv.newSub">Добавьте сервер в избранное</div>
           </div>
           <button class="modal-close" id="modal-server-close">
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -3686,7 +3832,7 @@
         </div>
         <div class="modal-body">
           <div class="modal-field">
-            <label data-i18n="srv.name">???????? ???????</label>
+            <label data-i18n="srv.name">Название сервера</label>
             <input type="text" id="modal-server-name" placeholder="" data-i18n-ph="srv.namePlaceholder">
           </div>
           <div class="modal-field">
@@ -3699,8 +3845,8 @@
           </div>
         </div>
         <div class="modal-footer">
-          <button class="stngs-btn ghost" id="modal-server-cancel" data-i18n="btn.cancel">??????</button>
-          <button class="stngs-btn primary" id="modal-server-submit" data-i18n="btn.add">????????</button>
+          <button class="stngs-btn ghost" id="modal-server-cancel" data-i18n="btn.cancel">Отмена</button>
+          <button class="stngs-btn primary" id="modal-server-submit" data-i18n="btn.add">Добавить</button>
         </div>
       </div>
     </div>
@@ -3881,8 +4027,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="mods.installTo">???????? ??????</div>
-          <div class="modal-header-sub" data-i18n="mods.installToSub">? ????? ?????? ???????????</div>
+          <div class="modal-header-title" data-i18n="mods.installTo">Выберите сборку</div>
+          <div class="modal-header-sub" data-i18n="mods.installToSub">В какую сборку установить?</div>
         </div>
         <button class="modal-close" id="modal-target-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -3899,8 +4045,8 @@
         <div id="target-build-list" class="build-option-list"></div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="modal-target-cancel" data-i18n="btn.cancel">??????</button>
-        <button class="stngs-btn primary" id="modal-target-confirm" disabled data-i18n="btn.install">??????????</button>
+        <button class="stngs-btn ghost" id="modal-target-cancel" data-i18n="btn.cancel">Отмена</button>
+        <button class="stngs-btn primary" id="modal-target-confirm" disabled data-i18n="btn.install">Установить</button>
       </div>
     </div>
   </div>
@@ -3921,8 +4067,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="deeplink.title">????????? ?? ????????</div>
-          <div class="modal-header-sub" id="dl-sub" data-i18n="deeplink.checking">????????? ??????</div>
+          <div class="modal-header-title" data-i18n="deeplink.title">Установка из браузера</div>
+          <div class="modal-header-sub" id="dl-sub" data-i18n="deeplink.checking">Проверяем ссылку…</div>
         </div>
         <button class="modal-close" id="dl-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -3944,7 +4090,7 @@
           </div>
           <span class="dl-type-tag hidden" id="dl-card-type"></span>
         </div>
-        <div class="dl-label hidden" id="dl-build-label" data-i18n="deeplink.pickBuild">???? ??????????</div>
+        <div class="dl-label hidden" id="dl-build-label" data-i18n="deeplink.pickBuild">Куда установить</div>
         <div class="build-option-list hidden" id="dl-build-list"></div>
         <div class="dl-note hidden" id="dl-note"></div>
         <div class="dl-progress hidden" id="dl-progress">
@@ -3958,8 +4104,8 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="dl-cancel" data-i18n="btn.cancel">??????</button>
-        <button class="stngs-btn primary" id="dl-confirm" disabled data-i18n="btn.install">??????????</button>
+        <button class="stngs-btn ghost" id="dl-cancel" data-i18n="btn.cancel">Отмена</button>
+        <button class="stngs-btn primary" id="dl-confirm" disabled data-i18n="btn.install">Установить</button>
       </div>
     </div>
   </div>
@@ -3980,8 +4126,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="share.title">?????????? ???????</div>
-          <div class="modal-header-sub" id="share-sub" data-i18n="share.preparing">??????? ??????</div>
+          <div class="modal-header-title" data-i18n="share.title">Поделиться сборкой</div>
+          <div class="modal-header-sub" id="share-sub" data-i18n="share.preparing">Готовим ссылку…</div>
         </div>
         <button class="modal-close" id="share-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -4014,13 +4160,13 @@
         </div>
         <div class="share-link-row hidden" id="share-link-row">
           <input class="stngs-input" id="share-link-input" type="text" readonly>
-          <button class="stngs-btn primary" id="share-copy" data-i18n="btn.copy">??????????</button>
+          <button class="stngs-btn primary" id="share-copy" data-i18n="btn.copy">Копировать</button>
         </div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="share-cancel" data-i18n="btn.cancel">??????</button>
-        <button class="stngs-btn primary hidden" id="share-open" data-i18n="btn.open">???????</button>
-        <button class="stngs-btn primary" id="share-done" data-i18n="btn.close">???????</button>
+        <button class="stngs-btn ghost" id="share-cancel" data-i18n="btn.cancel">Отмена</button>
+        <button class="stngs-btn primary hidden" id="share-open" data-i18n="btn.open">Открыть</button>
+        <button class="stngs-btn primary" id="share-done" data-i18n="btn.close">Закрыть</button>
       </div>
     </div>
   </div>
@@ -4041,8 +4187,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="shareImport.title">?????? ??????</div>
-          <div class="modal-header-sub" id="share-import-sub" data-i18n="shareImport.loading">????????? ?????????</div>
+          <div class="modal-header-title" data-i18n="shareImport.title">Импорт сборки</div>
+          <div class="modal-header-sub" id="share-import-sub" data-i18n="shareImport.loading">Загружаем сведения…</div>
         </div>
         <button class="modal-close" id="share-import-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -4070,8 +4216,7 @@
           <div class="share-import-files" id="share-import-files"></div>
         </div>
         <aside class="share-import-warn" role="note">
-          <div class="share-import-warn-title" data-i18n="shareImport.warnTitle">?????? ????????? ??? ??????? ??????
-          </div>
+          <div class="share-import-warn-title" data-i18n="shareImport.warnTitle">Будьте осторожны при импорте сборки</div>
           <div class="share-import-warn-text" data-i18n="shareImport.warnText">???????????? ?????? ?????? ?? ??????????
             ????? ??? ??????. ?? ?????????? ??????, ???? ?? ??????? ? ? ????????????: ? ?????? ????? ???? ???????????
             ????.</div>
@@ -4090,9 +4235,9 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="share-import-cancel" data-i18n="btn.cancel">??????</button>
+        <button class="stngs-btn ghost" id="share-import-cancel" data-i18n="btn.cancel">Отмена</button>
         <button class="stngs-btn primary" id="share-import-confirm" disabled
-          data-i18n="btn.import">?????????????</button>
+          data-i18n="btn.import">Импортировать</button>
       </div>
     </div>
   </div>
@@ -4110,7 +4255,7 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" id="server-build-title" data-i18n="servers.pickBuild">???????? ??????</div>
+          <div class="modal-header-title" id="server-build-title" data-i18n="servers.pickBuild">Выберите сборку</div>
           <div class="modal-header-sub" id="server-build-sub" data-i18n="servers.pickBuildSub">? ????? ?????? ??????????
             ? ?? ??????? ? ???.</div>
         </div>
@@ -4129,8 +4274,8 @@
         <div id="server-build-list" class="build-option-list"></div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="server-build-cancel" data-i18n="btn.cancel">??????</button>
-        <button class="stngs-btn primary" id="server-build-confirm" disabled data-i18n="btn.launch">?????????</button>
+        <button class="stngs-btn ghost" id="server-build-cancel" data-i18n="btn.cancel">Отмена</button>
+        <button class="stngs-btn primary" id="server-build-confirm" disabled data-i18n="btn.launch">Запустить</button>
       </div>
     </div>
   </div>
@@ -4238,10 +4383,10 @@
               d="M1 1.99989C1.00023 1.4478 1.44775 1 1.99989 1L12 1.00069C12.5523 1.00069 12.9999 1.4483 12.9999 2.00058L13.0006 12.0001C13.0006 12.5523 12.5528 12.9998 12.0007 13C11.4484 13 11.0008 12.5524 11.0008 12.0001L11.0001 4.41469L2.91421 12.5C2.52369 12.8905 1.89052 12.8905 1.5 12.5C1.10948 12.1095 1.10948 11.4763 1.5 11.0858L9.58589 3.00048L1.99989 2.99979C1.44761 2.99979 1 2.55218 1 1.99989Z"
               fill="currentColor" />
           </svg>
-          <span data-i18n="news.openOnSite">??????? ?? ?????</span>
+          <span data-i18n="news.openOnSite">Открыть на сайте</span>
         </button>
         <div style="flex:1;"></div>
-        <button class="mdl-btn" id="modal-news-close2" data-i18n="btn.close">???????</button>
+        <button class="mdl-btn" id="modal-news-close2" data-i18n="btn.close">Закрыть</button>
       </div>
     </div>
   </div>
@@ -4329,7 +4474,7 @@
         </button>
         <div style="flex:1;"></div>
         <button class="mdl-btn" id="modal-mod-ask-agent" type="button">
-          <span data-i18n="ai.askAboutMod">???????? ??????</span>
+          <span data-i18n="ai.askAboutMod">Спросить агента</span>
         </button>
         <button class="mdl-btn" id="modal-mod-versions">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
@@ -4352,7 +4497,7 @@
               d="M4 7C4 6.44772 4.44772 6 5 6H12C12.5523 6 13 6.44772 13 7C13 7.55228 12.5523 8 12 8H5C4.44772 8 4 7.55228 4 7Z"
               fill="currentColor" />
           </svg>
-          <span data-i18n="btn.allVersions">??? ??????</span>
+          <span data-i18n="btn.allVersions">Все версии</span>
         </button>
         <button class="mdl-btn primary" id="modal-mod-download-btn">
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
@@ -4363,7 +4508,7 @@
               d="M12.9999 3.09369C13.3903 3.48411 13.3901 4.1172 12.9999 4.50775L7.70704 9.70703C7.31652 10.0976 6.6835 10.0976 6.29298 9.70703L1.04736 4.50775C0.657133 4.1172 0.656935 3.48411 1.04736 3.09369C1.43779 2.70326 2.07087 2.70346 2.46142 3.09369L6.00001 6.58594L6.00001 1C6.00001 0.447715 6.44773 -2.4141e-08 7.00001 0C7.5523 2.4141e-08 8.00001 0.447715 8.00001 1V6.58594L11.5858 3.09369C11.9763 2.70346 12.6094 2.70326 12.9999 3.09369Z"
               fill="currentColor" />
           </svg>
-          <span data-i18n="btn.download">???????</span>
+          <span data-i18n="btn.download">Скачать</span>
         </button>
       </div>
     </div>
@@ -4385,9 +4530,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="import.title">?????? ??????</div>
-          <div class="modal-header-sub" id="import-modal-sub" data-i18n="import.sub">???? ??????? ??? ?????? ?? ????????
-            ????????</div>
+          <div class="modal-header-title" data-i18n="import.title">Импорт сборки</div>
+          <div class="modal-header-sub" id="import-modal-sub" data-i18n="import.sub">Локальный .mrpack / .zip или ссылка из экспорта лаунчера</div>
         </div>
         <button class="modal-close" id="modal-import-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -4432,11 +4576,11 @@
           </div>
         </div>
 
-        <div class="import-link-divider" data-i18n="import.linkDivider">??? ???????????? ?????? ?? ?????? ?????</div>
+        <div class="import-link-divider" data-i18n="import.linkDivider">Или импортируйте сборку по ссылке друга</div>
 
         <div id="import-pane-link" class="import-link-frame">
           <div class="modal-field">
-            <label for="import-link-input" data-i18n="import.linkLabel">?????? ?? ??????</label>
+            <label for="import-link-input" data-i18n="import.linkLabel">Ссылка на сборку</label>
             <input type="text" id="import-link-input" spellcheck="false" autocomplete="off"
               data-i18n-ph="import.linkPlaceholder"
               placeholder="https://?/instanceShare/? ??? uclient://import-instance?id=?">
@@ -4445,9 +4589,9 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button class="stngs-btn ghost" id="modal-import-cancel" data-i18n="btn.cancel">??????</button>
+        <button class="stngs-btn ghost" id="modal-import-cancel" data-i18n="btn.cancel">Отмена</button>
         <button class="stngs-btn primary" id="modal-import-confirm" disabled
-          data-i18n="btn.import">?????????????</button>
+          data-i18n="btn.import">Импортировать</button>
       </div>
     </div>
   </div>
@@ -4514,8 +4658,8 @@
           </svg>
         </div>
         <div class="modal-header-text">
-          <div class="modal-header-title" data-i18n="stats.title">?????????? ????</div>
-          <div class="modal-header-sub" data-i18n="stats.sub">?????????? ????? ?? ???????</div>
+          <div class="modal-header-title" data-i18n="stats.title">Статистика игры</div>
+          <div class="modal-header-sub" data-i18n="stats.sub">Наигранное время по сборкам</div>
         </div>
         <button class="modal-close" id="modal-stats-close">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -4578,7 +4722,56 @@
   </div>
 
   <div id="app-toast" class="app-toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js"></script>
+
+  <div id="modal-net" class="modal-overlay hidden">
+    <div class="modal-window md net-check">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <div class="modal-header-title" data-i18n="tasks.netTitle">Проверка соединения</div>
+          <div class="modal-header-sub" data-i18n="tasks.netHint">Серверы, которыми пользуется клиент</div>
+        </div>
+        <button type="button" class="modal-close" id="modal-net-close" data-i18n-title="btn.close" title="Закрыть">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M0 1.06066C0 0.474874 0.474874 0 1.06066 0C1.34196 0 1.61175 0.111748 1.81066 0.31066L11.6893 10.1893C11.8883 10.3883 12 10.658 12 10.9393C12 11.5251 11.5251 12 10.9393 12C10.658 12 10.3883 11.8883 10.1893 11.6893L0.31066 1.81066C0.111748 1.61175 0 1.34196 0 1.06066Z" fill="currentColor"/><path d="M1.06066 12C0.474874 12 0 11.5251 0 10.9393C0 10.658 0.111748 10.3883 0.31066 10.1893L10.1893 0.31066C10.3883 0.111748 10.658 0 10.9393 0C11.5251 0 12 0.474874 12 1.06066C12 1.34196 11.8883 1.61175 11.6893 1.81066L1.81066 11.6893C1.61175 11.8883 1.34196 12 1.06066 12Z" fill="currentColor"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="net-check-summary" class="net-check-summary"></div>
+        <div id="net-check-groups" class="net-check-groups"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="mdl-btn" id="net-check-copy" data-i18n="tasks.netCopy">Скопировать</button>
+        <div style="flex:1"></div>
+        <button type="button" class="mdl-btn" id="net-check-again" data-i18n="tasks.netAgain">Проверить</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Окно откроет app.js, когда словарь и первый экран дома уже нарисованы.
+    (function () {
+      if (window.__ucChromeSent) return;
+      setTimeout(function () {
+        if (window.__ucChromeSent) return;
+        window.__ucChromeSent = true;
+        var msg = JSON.stringify({ op: 'send', channel: 'ui:chrome', args: [] });
+        try {
+          var host = window.chrome && window.chrome.webview;
+          if (host) host.postMessage(msg);
+        } catch (e) { /* запасной таймер в окне */ }
+      }, 8000);
+    })();
+  </script>
+  <script src="image-budget.js" defer></script>
+  <script src="app.js" defer></script>
+  </div>
+  <div id="cream-welcome" class="cream-welcome" hidden aria-hidden="true">
+    <div class="cream-welcome__veil"></div>
+    <canvas class="cream-welcome__canvas" aria-hidden="true"></canvas>
+    <div class="cream-welcome__stage">
+      <img class="cream-welcome__logo" src="../../assets/creamLogo.svg" width="128" height="128" alt="">
+      <div class="cream-welcome__title">Добро пожаловать в<br>Project Cream</div>
+      <div class="cream-welcome__sub">Undefined Client 2.0</div>
+    </div>
   </div>
 </body>
 

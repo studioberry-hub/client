@@ -684,6 +684,7 @@ export async function downloadModInstallPlan(
   let doneCount = 0;
 
   try {
+    let rootError = '';
     await runWithConcurrency(plan.toInstall, PROXY_MAX_CONCURRENT_DOWNLOADS, async (item) => {
       const subDir = CONTENT_SUBDIRS[item.contentType] || 'mods';
       const targetDir = path.join(instanceRoot, subDir);
@@ -698,22 +699,30 @@ export async function downloadModInstallPlan(
         total,
       });
 
-      await downloadModrinthFile(item.fileUrl, filePath, {
-        reason: item.isDependency ? 'dependency' : 'standalone',
-        expectedSize: item.fileSize,
-        sha1: item.sha1,
-        onProgress: (received, sizeTotal) => {
-          const percent = sizeTotal > 0 ? Math.round((received / sizeTotal) * 100) : 0;
-          onProgress?.({
-            type: 'progress',
-            filename: item.filename,
-            percent,
-            received,
-            total: sizeTotal,
-            index: doneCount + 1,
-          });
-        },
-      });
+      try {
+        await downloadModrinthFile(item.fileUrl, filePath, {
+          reason: item.isDependency ? 'dependency' : 'standalone',
+          expectedSize: item.fileSize,
+          sha1: item.sha1,
+          onProgress: (received, sizeTotal) => {
+            const percent = sizeTotal > 0 ? Math.round((received / sizeTotal) * 100) : 0;
+            onProgress?.({
+              type: 'progress',
+              filename: item.filename,
+              percent,
+              received,
+              total: sizeTotal,
+              index: doneCount + 1,
+            });
+          },
+        });
+      } catch (err) {
+        if (isDownloadCancelled(err)) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        if (!item.isDependency) rootError = message;
+        onProgress?.({ type: 'error', message: `${item.filename}: ${message}` });
+        return;
+      }
 
       const i = ++doneCount;
       onProgress?.({ type: 'batch', i, n: total, file: item.filename });
@@ -736,6 +745,10 @@ export async function downloadModInstallPlan(
         isDependency: item.isDependency,
       });
     });
+    if (rootError) {
+      onProgress?.({ type: 'error', message: rootError });
+      return { success: false, error: `Download failed: ${rootError}` };
+    }
 
     onProgress?.({ type: 'done' });
 

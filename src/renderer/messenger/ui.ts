@@ -2,12 +2,35 @@
 
 import { createSkinAnimation, locatorColorFromUuid, SkinViewEngine } from 'skinviewengine';
 import { catalogImageUrl, DEFAULT_ACCOUNT_SKIN_URL, getApiBase, skinImageUrl } from '../../shared/apiBase';
+import { fixedPx } from '../ui-zoom';
 import { cropWornHead, resolveWornSkinUrl, wornSkinProxyUrl, type SkinLookup } from '../worn-skin';
 import { fetchUserSocialPosts, openSocialPost, renderUserPostsHtml } from '../social-feed';
 import { openImageViewer } from '../image-viewer';
 import { openVideoViewer } from '../video-player';
 import { feedMessengerEvent, syncChatsScreen } from '../chatsV2/uclientBridge';
-import { shouldPlayMessageSound } from '../chatsV2/store';
+import { S, shouldPlayMessageSound } from '../chatsV2/store';
+import { setPresence } from '../chatsV2/ws';
+import { openDm } from '../chatsV2/nav';
+import { bindBadgeCards } from '../chatsV2/views/aside';
+import { callStart } from '../chatsV2/rtc';
+import { IC, IMG } from '../chatsV2/icons';
+import {
+  badgeUrl,
+  ensureUserSocial,
+  badgeCardInfo,
+  iconBadgesFor,
+  tagCssColor,
+  tagIconHtml,
+  userCardBanner,
+  visibleGuildTag,
+  socialUser,
+  setMyProfile,
+  setMyGuildTag,
+  setUserBanner,
+  socialServer,
+} from '../chatsV2/social';
+import { assetUrl } from '../chatsV2/util';
+import { loadProfileLinkPreview, type ProfileLinkPreview } from '../profile-link-preview';
 import {
   acceptIncoming,
   declineIncoming,
@@ -28,6 +51,8 @@ export type MessengerActivity = {
   playing?: boolean;
   /** Хост открыл мир для друзей (не гость на чужом сервере) */
   hosting?: boolean;
+  /** Id шаринга сборки, чтобы друг мог её скачать */
+  shareId?: string | null;
   /** false — вход на сервер или свой хост, это не мир для друзей */
   worldShare?: boolean;
   at?: number | null;
@@ -52,6 +77,7 @@ export type MessengerUser = {
   createdAt?: number | null;
   sharedChats?: number | null;
   verified?: boolean;
+  staff?: boolean;
   role?: string;
   blockedByMe?: boolean;
   /** none | outgoing | incoming | friends */
@@ -155,8 +181,11 @@ export type MessengerHost = {
   resolveServerIcon?: (name: string | null | undefined) => string | null;
   /** Локальные сборки лаунчера для выбора «сборки группы» */
   listLocalBuilds?: () => { id: string; name: string; meta: string }[];
-  /** Открыть импорт шаринга по id */
-  openInstanceShare?: (shareId: string) => void | Promise<void>;
+  /** Открыть импорт шаринга по id. join — запустить сборку на этот адрес после скачивания. */
+  openInstanceShare?: (
+    shareId: string,
+    join?: { ip: string; port: number; name?: string },
+  ) => void | Promise<void>;
   openOfficialNews?: (postId: string) => void;
   /** Создать шаринг сборки → { id, url } */
   createInstanceShare?: (buildId: string) => Promise<{
@@ -317,6 +346,8 @@ let profileViewer: SkinViewEngine | null = null;
 let profileSkinLoaded: string | null = null;
 /** DM-профиль, открытый в модалке — для live presence/activity */
 let openProfileUser: MessengerUser | null = null;
+let profileEditOpen = false;
+let profileUserTab: 'main' | 'links' = 'main';
 /** Файлы, выбранные к отправке (до сабмита) */
 let pendingFiles: MessengerPendingFile[] = [];
 /** Вкладка сайдбара: чаты / друзья / миры / блоки */
@@ -335,6 +366,10 @@ let myPresenceStatus: 'online' | 'busy' | 'dnd' | 'offline' = 'online';
 let boundAccountKey: string | null = null;
 /** Последний детект LAN-порта Open to LAN */
 let lastDetectedLanPort: number | null = null;
+/** Клик «Открыть по сети» уже ушёл в реле, туннель ещё не подтверждён */
+let relayBusy = false;
+/** Текст последней ошибки реле — карточка «Мой мир» показывает его вместо вечной подсказки */
+let lastRelayError = '';
 /** Активная relay-сессия хоста */
 let hostRelaySession: {
   sessionId: string;
@@ -605,7 +640,7 @@ function parseShareId(raw: string): string | null {
   if (!s) return null;
   if (/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(s) || /^[0-9a-f-]{20,}$/i.test(s)) return s;
   try {
-    if (s.startsWith('uclient://')) {
+    if (s.startsWith('uclient://') || s.startsWith('uclientx://')) {
       const q = s.split('?')[1] || '';
       const id = new URLSearchParams(q).get('id');
       return id ? decodeURIComponent(id) : null;
@@ -621,9 +656,10 @@ function parseShareId(raw: string): string | null {
   return null;
 }
 
-const PROFILE_FRAME = { fillY: 0.58, maxFillX: 0.7, offsetY: -0.1 };
-/** Fallback, если CSS-переменная не прочиталась */
-const PROFILE_BG_FALLBACK = 0x202020;
+const PROFILE_FRAME = { fillY: 0.7, maxFillX: 0.76, offsetY: -0.02 };
+/** Тот же цвет, что у колонок модалки профиля */
+const PROFILE_BG_FALLBACK = 0x1e1f22;
+const ICON_IDLE_GAME = '../../assets/icons/gamepad.svg';
 /** Мягкий, но яркий свет онлайн-профиля */
 const PROFILE_LIGHT_ONLINE = {
   keyIntensity: 1.25,
@@ -646,7 +682,6 @@ const PROFILE_RIM_ONLINE = 0.3;
 const PROFILE_HEMI_OFFLINE = 0.22;
 const PROFILE_RIM_OFFLINE = 0.06;
 const DEFAULT_BUILD_ICON = '../../assets/InstancesIcons/newBuild.png';
-const DEFAULT_SERVER_ICON = '../../assets/icons/serverIcon.png';
 const ICON_ELY = '../../assets/icons/elyby.svg';
 const ICON_MS = '../../assets/icons/microsoft.svg';
 const ICON_JOINED = '../../assets/icons/userregistered.svg';
@@ -654,6 +689,9 @@ const ICON_UACC = '../../assets/icons/undefinedacc.svg';
 /** Канонический скин системного бота Undefined Studio */
 const PROJECT_BOT_SKIN_URL = 'https://s.namemc.com/i/d1d81be1a4cf9aa3.png';
 const PROJECT_BOT_UACC_ID = 'uacc_id1';
+const ECHO_BOT_ID = 'bot:echo';
+const ECHO_BOT_UACC_ID = 'uacc_echo';
+const ECHO_BOT_AVATAR = '../../assets/echo/voice-avatar.png';
 const LOCAL_FILE_KEY = 'msgr-local-files';
 
 function $(id: string): HTMLElement | null {
@@ -663,6 +701,10 @@ function $(id: string): HTMLElement | null {
 function isProjectBotUser(user?: { id?: string; provider?: string } | null): boolean {
   if (!user) return false;
   return user.provider === 'bot' || String(user.id || '').startsWith('bot:');
+}
+
+function isEchoBotUser(user?: { id?: string } | null): boolean {
+  return String(user?.id || '') === ECHO_BOT_ID;
 }
 
 function providerLabel(provider: string): string {
@@ -962,18 +1004,30 @@ async function resolveInviteAddress(inv: NonNullable<typeof lastGameInvite>): Pr
   return null;
 }
 
+function localBuildNamed(name: string): boolean {
+  const q = name.trim().toLowerCase();
+  if (!q) return true;
+  return (host?.listLocalBuilds?.() || []).some((b) => b.name.trim().toLowerCase() === q);
+}
+
+/** Уже выложенный шар сборки друга, если в активности нет id. */
+async function lookupFriendShare(name: string, author: string): Promise<string> {
+  const q = new URLSearchParams({ name, author });
+  try {
+    const res = await fetch(`${getApiBase()}/api/instance-share/lookup?${q}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return '';
+    const data = await res.json();
+    return String(data?.id || '');
+  } catch {
+    return '';
+  }
+}
+
 async function joinFromInvite(inv: NonNullable<typeof lastGameInvite>): Promise<void> {
   if (!host?.launchJoinServer) {
     toast(host?.t('msgr.joinUnavailable') || 'Join unavailable');
-    return;
-  }
-  const builds = host.listLocalBuilds?.() || [];
-  const hasBuild =
-    !inv.buildName ||
-    builds.some((b) => b.name.toLowerCase() === String(inv.buildName).toLowerCase());
-  if (!hasBuild && inv.shareId && host.openInstanceShare) {
-    toast(host.t('msgr.joinBuildHint', { name: inv.buildName || '' }));
-    await host.openInstanceShare(inv.shareId);
     return;
   }
   const addr = await resolveInviteAddress(inv);
@@ -981,8 +1035,17 @@ async function joinFromInvite(inv: NonNullable<typeof lastGameInvite>): Promise<
     toast(host.t('msgr.joinFailed', { msg: relayErrMsg('address') }));
     return;
   }
-  if (inv.buildName) {
-    toast(host.t('msgr.joinBuildHint', { name: inv.buildName }));
+  const wanted = String(inv.buildName || '').trim();
+  if (wanted && !localBuildNamed(wanted)) {
+    let shareId = String(inv.shareId || '').trim();
+    if (!shareId) shareId = await lookupFriendShare(wanted, inv.from?.username || '');
+    if (shareId && host.openInstanceShare) {
+      toast(host.t('msgr.joinDownloadBuild', { name: wanted }));
+      await host.openInstanceShare(shareId, { ip: addr.ip, port: addr.port, name: addr.name });
+      return;
+    }
+    toast(host.t('msgr.joinBuildMissing', { name: wanted }));
+    return;
   }
   await host.launchJoinServer(addr, {
     buildName: inv.buildName,
@@ -1091,8 +1154,10 @@ function renderHostPanelHtml(): string {
 }
 
 function updateSharePanel(): void {
-  // Панель встроена во вкладку «Миры» — перерисовываем список
-  if (railTab === 'worlds') renderWorldsList();
+  // Подсказка «Esc → Открыть для сети» живёт в старой панели. Её тоже снимаем, когда порт уже известен.
+  if ($('msgr-worlds-list')) renderWorldsList();
+  // Экран чатов v2 сам не слушает порт: без события карточка «Мой мир» остаётся на старой подсказке.
+  window.dispatchEvent(new CustomEvent('cv2-lan-host'));
 }
 
 function renderWorldsList(): void {
@@ -1307,11 +1372,15 @@ export type LanHostView = {
   gameOn: boolean;
   lanReady: boolean;
   open: boolean;
+  /** Локальный LAN-порт из latest.log. Реле само по себе этим полем не подтверждается. */
+  port: number | null;
+  relayBusy: boolean;
   addr: string;
   name: string;
   build: string;
   version: string;
   loader: string;
+  relayError: string;
 };
 
 /** Состояние своего мира для экрана «Миры по сети». */
@@ -1322,17 +1391,20 @@ export function lanHostView(): LanHostView {
     gameOn: Boolean(running?.id),
     lanReady: open || Boolean(lastDetectedLanPort),
     open,
+    port: lastDetectedLanPort,
+    relayBusy,
     addr: open ? `${hostRelaySession!.publicHost}:${hostRelaySession!.publicPort}` : '',
     name: shareLanServerName(),
     build: String(hostRelaySession?.buildName || running?.name || ''),
     version: String(hostRelaySession?.gameVersion || running?.gameVersion || ''),
     loader: String(hostRelaySession?.loader || running?.loader || ''),
+    relayError: lastRelayError,
   };
 }
 
 export function lanHostStamp(): string {
   const v = lanHostView();
-  return `${v.gameOn ? 1 : 0}${v.lanReady ? 1 : 0}${v.open ? 1 : 0}:${v.addr}`;
+  return `${v.gameOn ? 1 : 0}${v.lanReady ? 1 : 0}${v.open ? 1 : 0}${v.relayBusy ? 1 : 0}:${v.port ?? 0}:${v.addr}:${v.relayError}`;
 }
 
 /** Открыть свой мир, не рассылая карточки друзьям. */
@@ -1449,12 +1521,31 @@ async function shareLanWithFriends(opts?: { silent?: boolean }): Promise<void> {
   }
   if (port) lastDetectedLanPort = port;
   if (!port) {
+    lastRelayError = '';
     toast(host.t('msgr.shareNeedLan'));
     updateSharePanel();
     return;
   }
+  relayBusy = true;
+  lastRelayError = '';
+  updateSharePanel();
+  try {
   toast(host.t('msgr.shareStarting'));
   const worldName = shareLanServerName();
+  let shareId: string | undefined;
+  let shareUrl: string | undefined;
+  if (host.createInstanceShare) {
+    toast(host.t('msgr.shareCreatingPack'));
+    try {
+      const share = await host.createInstanceShare(running.id);
+      if (share?.ok && share.id) {
+        shareId = share.id;
+        shareUrl = share.url;
+      }
+    } catch {
+      /* шаринг сборки опционален: мир всё равно откроется */
+    }
+  }
   const started = await host.api.gameRelayStart(port, {
     buildId: running.id,
     buildName: running.name,
@@ -1463,9 +1554,12 @@ async function shareLanWithFriends(opts?: { silent?: boolean }): Promise<void> {
     serverName: worldName,
   });
   if (!started?.ok || !started.session) {
-    toast(host.t('msgr.shareFailed', { msg: relayErrMsg(started?.code, started?.error) }));
+    lastRelayError = host.t('msgr.shareFailed', { msg: relayErrMsg(started?.code, started?.error) });
+    toast(lastRelayError);
+    updateSharePanel();
     return;
   }
+  lastRelayError = '';
   const session = started.session as {
     sessionId: string;
     publicHost: string;
@@ -1483,21 +1577,6 @@ async function shareLanWithFriends(opts?: { silent?: boolean }): Promise<void> {
     loader: running.loader,
   };
   updateSharePanel();
-
-  let shareId: string | undefined;
-  let shareUrl: string | undefined;
-  if (host.createInstanceShare) {
-    toast(host.t('msgr.shareCreatingPack'));
-    try {
-      const share = await host.createInstanceShare(running.id);
-      if (share?.ok && share.id) {
-        shareId = share.id;
-        shareUrl = share.url;
-      }
-    } catch {
-      /* шаринг сборки опционален */
-    }
-  }
 
   const worldMeta = {
     mode: 'relay' as const,
@@ -1525,6 +1604,7 @@ async function shareLanWithFriends(opts?: { silent?: boolean }): Promise<void> {
         loader: running.loader,
         serverName: worldName,
         serverHost: addr,
+        shareId,
       },
     });
     toast('Мир открыт по сети');
@@ -1547,6 +1627,10 @@ async function shareLanWithFriends(opts?: { silent?: boolean }): Promise<void> {
     toast(host.t('msgr.shareOkNone'));
   }
   updateSharePanel();
+  } finally {
+    relayBusy = false;
+    updateSharePanel();
+  }
 }
 
 async function stopHostRelayShare(): Promise<void> {
@@ -1566,6 +1650,12 @@ async function stopHostRelayShare(): Promise<void> {
   });
   updateSharePanel();
   toast(host?.t('msgr.shareStopped') || 'Share stopped');
+}
+
+/** Пока игра жива, подтянуть порт из лога и перерисовать карточку. Клик для этого не нужен. */
+export async function refreshLanHost(): Promise<void> {
+  await ensureLanWatch();
+  updateSharePanel();
 }
 
 /** Следим за LAN, пока игра запущена — панель хоста появляется только после Open to LAN */
@@ -1602,9 +1692,13 @@ function applyHostTunnelState(data: Record<string, unknown>): void {
   if (data?.serverId) return;
   if (!data?.active) {
     hostRelaySession = null;
+    if (data?.reason === 'control_closed') {
+      lastRelayError = 'Реле разорвало соединение. Нажмите «Открыть по сети» ещё раз.';
+    }
     updateSharePanel();
     return;
   }
+  lastRelayError = '';
   hostRelaySession = {
     sessionId: String(data.sessionId || ''),
     publicHost: String(data.publicHost || ''),
@@ -1691,7 +1785,9 @@ function bindGameRelayEvents(): void {
   unsubLanPort?.();
   unsubTunnel?.();
   unsubLanPort = host?.api.onGameRelayLanPort?.((data) => {
-    lastDetectedLanPort = data.port != null && Number(data.port) > 0 ? Number(data.port) : null;
+    const next = data.port != null && Number(data.port) > 0 ? Number(data.port) : null;
+    if (!next) lastRelayError = '';
+    lastDetectedLanPort = next;
     updateSharePanel();
   }) || null;
   unsubTunnel =
@@ -1737,6 +1833,333 @@ function normalizePresenceStatus(raw?: string | null): 'online' | 'busy' | 'dnd'
 }
 
 /** Эффективный статус: ручной offline всегда offline; иначе с учётом lastSeen */
+/** Подпись статуса как в карточках чата и в секторе профиля: без «был в сети». */
+function presenceCaption(user?: {
+  lastSeenAt?: number | null;
+  presenceStatus?: string | null;
+  id?: string;
+  provider?: string;
+} | null): { key: 'online' | 'busy' | 'dnd' | 'offline'; label: string } {
+  const key = resolvePresence(user);
+  if (key === 'busy') return { key, label: 'Спит' };
+  if (key === 'dnd') return { key, label: 'Не беспокоить' };
+  if (key === 'offline') return { key, label: 'Не в сети' };
+  return { key: 'online', label: 'В сети' };
+}
+
+function paintProfileStatus(statusEl: HTMLElement, user: MessengerUser | null, bot = false): void {
+  const cap = bot ? { key: 'online' as const, label: 'В сети' } : presenceCaption(user);
+  statusEl.className = `msgr-profile__status is-${cap.key}`;
+  statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host!.escapeHtml(cap.label)}`;
+  const avatarEl = $('msgr-profile-avatar');
+  if (avatarEl) {
+    avatarEl.classList.remove('is-online', 'is-busy', 'is-dnd', 'is-offline');
+    avatarEl.classList.add(`is-${cap.key}`);
+  }
+}
+
+function chatPeerId(siteId: string): number {
+  for (const [id, key] of S.userKeys) if (key === siteId) return id;
+  return 0;
+}
+
+function paintProfileSocialChrome(userId: string): void {
+  const bannerEl = $('msgr-profile-banner');
+  const iconsEl = $('msgr-profile-icons');
+  const tagEl = $('msgr-profile-tag');
+  const banner = userCardBanner(userId);
+  const panel = bannerEl?.closest('.msgr-profile__panel');
+  if (bannerEl) {
+    const url = assetUrl(banner.url);
+    bannerEl.hidden = !banner.show;
+    bannerEl.style.backgroundImage = url ? `url("${url.replace(/"/g, '')}")` : '';
+    bannerEl.classList.toggle('has-image', Boolean(url));
+    panel?.classList.toggle('has-banner', banner.show);
+  }
+  if (iconsEl) {
+    const badges = iconBadgesFor(userId).filter((badge) => badge.id !== 'uc_founder');
+    iconsEl.hidden = !badges.length;
+    iconsEl.innerHTML = badges
+      .map((badge) => `<button type="button" class="msgr-profile__icon" data-badge-id="${host!.escapeHtml(badge.id)}" aria-label="${host!.escapeHtml(badgeCardInfo(badge).title)}"><img src="${host!.escapeHtml(badgeUrl(badge.asset))}" alt=""></button>`)
+      .join('');
+  }
+  if (tagEl) {
+    const tag = visibleGuildTag(userId);
+    tagEl.innerHTML = tag?.name
+      ? `<span class="msgr-profile__guild" style="--tag:${host!.escapeHtml(tagCssColor(tag.color))}">${tag.iconAsset ? tagIconHtml(tag.iconAsset, 12) : ''}<span>${host!.escapeHtml(tag.name)}</span></span>`
+      : '';
+  }
+}
+
+function clearProfileSocialChrome(): void {
+  const bannerEl = $('msgr-profile-banner');
+  const iconsEl = $('msgr-profile-icons');
+  const tagEl = $('msgr-profile-tag');
+  if (bannerEl) {
+    bannerEl.hidden = true;
+    bannerEl.style.backgroundImage = '';
+    bannerEl.classList.remove('has-image');
+    bannerEl.closest('.msgr-profile__panel')?.classList.remove('has-banner');
+  }
+  const loginEl = $('msgr-profile-login');
+  if (loginEl) {
+    loginEl.hidden = true;
+    loginEl.textContent = '';
+  }
+  if (iconsEl) {
+    iconsEl.hidden = true;
+    iconsEl.innerHTML = '';
+  }
+  if (tagEl) tagEl.innerHTML = '';
+  const bioEl = $('msgr-profile-bio');
+  const linksEl = $('msgr-profile-links');
+  const customEl = $('msgr-profile-custom');
+  if (bioEl) {
+    bioEl.hidden = true;
+    bioEl.innerHTML = '';
+  }
+  if (linksEl) {
+    linksEl.hidden = true;
+    linksEl.innerHTML = '';
+  }
+  if (customEl) {
+    customEl.hidden = true;
+    customEl.innerHTML = '';
+    customEl.dataset.keep = '';
+  }
+  const userTabs = $('msgr-profile-user-tabs');
+  if (userTabs) userTabs.hidden = true;
+  const pages = $('msgr-profile-pages');
+  if (pages) pages.hidden = false;
+}
+
+function profileBioHtml(raw: string): string {
+  const esc = host?.escapeHtml || ((value: string) => value);
+  return esc(raw).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>').replace(/\n/g, '<br>');
+}
+
+function applyProfileUserTab(): void {
+  const tabs = $('msgr-profile-user-tabs');
+  const pages = $('msgr-profile-pages');
+  const bioEl = $('msgr-profile-bio');
+  const linksEl = $('msgr-profile-links');
+  const customEl = $('msgr-profile-custom');
+  if (tabs) {
+    tabs.hidden = false;
+    tabs.querySelectorAll<HTMLElement>('[data-user-tab]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.userTab === profileUserTab);
+    });
+  }
+  if (pages) pages.hidden = profileUserTab !== 'main';
+  if (bioEl) bioEl.hidden = profileUserTab !== 'main' || !bioEl.innerHTML || profileEditOpen;
+  if (customEl) customEl.hidden = profileUserTab !== 'main' || customEl.dataset.keep !== '1';
+  if (linksEl) linksEl.hidden = profileUserTab !== 'links';
+}
+
+function linkCardHtml(preview: ProfileLinkPreview): string {
+  const esc = host?.escapeHtml || ((value: string) => value);
+  const icon = preview.kind === 'youtube'
+    ? '../../assets/profile-links/youtube.png'
+    : preview.kind === 'telegram'
+      ? '../../assets/profile-links/telegram.png'
+      : '../../assets/profile-links/namemc-touch.png';
+  const avatar = preview.avatar
+    ? `<img src="${esc(preview.avatar)}" alt="">`
+    : `<img class="msgr-profile__link-fallback" src="${icon}" alt="">`;
+  return `<button type="button" class="msgr-profile__link-card" data-profile-link="${esc(preview.href)}">
+    <span class="msgr-profile__link-ava">${avatar}<img class="msgr-profile__link-mark" src="${icon}" alt=""></span>
+    <span class="msgr-profile__link-text"><b>${esc(preview.title)}</b><i>${esc(preview.subtitle)}</i></span>
+  </button>`;
+}
+
+async function paintProfileLinkCards(userId: string, links: { youtube?: string | null; telegram?: string | null; namemc?: string | null }): Promise<void> {
+  const linksEl = $('msgr-profile-links');
+  if (!linksEl) return;
+  const jobs: Array<Promise<ProfileLinkPreview>> = [];
+  const api = {
+    profileLinkPreview: async (kind: ProfileLinkPreview['kind'], url: string) => {
+      const res = await req('/social/link-preview', { query: { kind, url } });
+      return res?.ok ? (res.data as ProfileLinkPreview) : null;
+    },
+  };
+  if (links.youtube) jobs.push(loadProfileLinkPreview(api, 'youtube', links.youtube));
+  if (links.telegram) jobs.push(loadProfileLinkPreview(api, 'telegram', links.telegram));
+  if (links.namemc) jobs.push(loadProfileLinkPreview(api, 'namemc', links.namemc));
+  if (!jobs.length) {
+    linksEl.innerHTML = '<div class="msgr-profile__links-empty">Ссылок пока нет</div>';
+    return;
+  }
+  linksEl.innerHTML = '<div class="msgr-profile__links-empty">Загрузка ссылок…</div>';
+  const cards = await Promise.all(jobs);
+  if (openProfileUser?.id !== userId) return;
+  linksEl.innerHTML = cards.map(linkCardHtml).join('');
+  linksEl.querySelectorAll<HTMLElement>('[data-profile-link]').forEach((card) => {
+    card.addEventListener('click', () => {
+      const href = card.dataset.profileLink || '';
+      const open = host?.api as { openExternal?: (url: string) => void };
+      if (href) open?.openExternal?.(href);
+    });
+  });
+}
+
+function bindProfileUserTabs(userId: string, self: boolean): void {
+  const tabs = $('msgr-profile-user-tabs');
+  if (!tabs || tabs.dataset.bound === '1') {
+    applyProfileUserTab();
+    return;
+  }
+  tabs.dataset.bound = '1';
+  tabs.addEventListener('click', (event) => {
+    const btn = (event.target as HTMLElement).closest<HTMLElement>('[data-user-tab]');
+    const tab = btn?.dataset.userTab;
+    if (tab !== 'main' && tab !== 'links') return;
+    profileUserTab = tab;
+    applyProfileUserTab();
+    if (tab === 'links' && openProfileUser?.id) {
+      const social = socialUser(openProfileUser.id);
+      void paintProfileLinkCards(openProfileUser.id, social?.links || {});
+    }
+  });
+  applyProfileUserTab();
+  void userId;
+  void self;
+}
+
+function paintProfileExtras(userId: string, self: boolean): void {
+  const social = socialUser(userId);
+  const bioEl = $('msgr-profile-bio');
+  const linksEl = $('msgr-profile-links');
+  const customEl = $('msgr-profile-custom');
+  const bio = String(social?.bio || '').trim();
+  bindProfileUserTabs(userId, self);
+  if (bioEl) {
+    bioEl.innerHTML = bio ? profileBioHtml(bio) : '';
+    bioEl.querySelectorAll('a').forEach((link) => {
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        const href = (link as HTMLAnchorElement).href;
+        const api = host?.api as { openExternal?: (url: string) => void };
+        api?.openExternal?.(href);
+      });
+    });
+  }
+  const links = social?.links || {};
+  if (linksEl && profileUserTab === 'links') void paintProfileLinkCards(userId, links);
+  applyProfileUserTab();
+  if (!customEl) return;
+  if (!self) {
+    customEl.hidden = true;
+    customEl.innerHTML = '';
+    customEl.dataset.keep = '';
+    applyProfileUserTab();
+    return;
+  }
+  customEl.dataset.keep = '1';
+  // Редактор открывается только по явной кнопке, на карточке его сразу не показываем.
+  if (!profileEditOpen) {
+    customEl.hidden = false;
+    customEl.innerHTML = `<button type="button" class="msgr-profile__edit" id="msgr-profile-edit">Настроить свой профиль</button>`;
+    customEl.querySelector('#msgr-profile-edit')?.addEventListener('click', () => {
+      profileEditOpen = true;
+      paintProfileExtras(userId, true);
+    });
+    return;
+  }
+  const servers = S.rooms
+    .filter((room) => room.kind === 'server')
+    .map((room) => {
+      const id = String(room.site_id || room.id);
+      const server = socialServer(id);
+      return server?.tag?.name ? { id, name: room.name, tag: server.tag.name } : null;
+    })
+    .filter((item): item is { id: string; name: string; tag: string } => Boolean(item));
+  customEl.hidden = false;
+  customEl.innerHTML = `
+    <div class="modal-field">
+      <label>Описание</label>
+      <textarea class="cv2-input" id="msgr-profile-bio-edit" maxlength="500" placeholder="До 500 символов">${host!.escapeHtml(bio)}</textarea>
+    </div>
+    <div class="modal-field"><label>YouTube</label><input class="cv2-input" id="msgr-profile-link-youtube" value="${host!.escapeHtml(links.youtube || '')}"></div>
+    <div class="modal-field"><label>Telegram</label><input class="cv2-input" id="msgr-profile-link-telegram" value="${host!.escapeHtml(links.telegram || '')}"></div>
+    <div class="modal-field"><label>NameMC</label><input class="cv2-input" id="msgr-profile-link-namemc" value="${host!.escapeHtml(links.namemc || '')}"></div>
+    <div class="modal-field">
+      <label>Тег сервера</label>
+      <div class="stngs-select-wrap" id="msgr-profile-tag-wrap">
+        <button type="button" class="stngs-select-btn" id="msgr-profile-tag-btn"><span class="stngs-select-value">${host!.escapeHtml(servers.find((item) => item.id === social?.guildTag?.serverId)?.tag || 'Без тега сервера')}</span><svg class="stngs-select-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="stngs-select-menu">
+          <div class="stngs-select-opt ${social?.guildTag?.serverId ? '' : 'selected'}" data-tag-id="">Без тега сервера</div>
+          ${servers.map((item) => `<div class="stngs-select-opt ${social?.guildTag?.serverId === item.id ? 'selected' : ''}" data-tag-id="${host!.escapeHtml(item.id)}">${host!.escapeHtml(item.name)} · ${host!.escapeHtml(item.tag)}</div>`).join('')}
+        </div>
+      </div>
+      <input type="hidden" id="msgr-profile-tag-pick" value="${host!.escapeHtml(social?.guildTag?.serverId || '')}">
+    </div>
+    <button type="button" class="stngs-btn" id="msgr-profile-cover">Обложка</button>
+    <button type="button" class="stngs-btn primary" id="msgr-profile-save">Сохранить профиль</button>
+    <button type="button" class="stngs-btn" id="msgr-profile-edit-cancel">Отмена</button>`;
+  customEl.querySelector('#msgr-profile-save')?.addEventListener('click', async () => {
+    const bioValue = (customEl.querySelector('#msgr-profile-bio-edit') as HTMLTextAreaElement | null)?.value || '';
+    const nextLinks = {
+      youtube: (customEl.querySelector('#msgr-profile-link-youtube') as HTMLInputElement | null)?.value || '',
+      telegram: (customEl.querySelector('#msgr-profile-link-telegram') as HTMLInputElement | null)?.value || '',
+      namemc: (customEl.querySelector('#msgr-profile-link-namemc') as HTMLInputElement | null)?.value || '',
+    };
+    const tagId = (customEl.querySelector('#msgr-profile-tag-pick') as HTMLInputElement | null)?.value || '';
+    try {
+      await setMyProfile({ bio: bioValue, links: nextLinks });
+      await setMyGuildTag(tagId);
+      toast('Профиль сохранён');
+      profileEditOpen = false;
+      paintProfileSocialChrome(userId);
+      paintProfileExtras(userId, true);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Не удалось сохранить профиль');
+    }
+  });
+  customEl.querySelector('#msgr-profile-cover')?.addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+        reader.readAsDataURL(file);
+      });
+      try {
+        await setUserBanner(dataUrl);
+        toast('Обложка сохранена');
+        paintProfileSocialChrome(userId);
+      } catch (error) {
+        toast(error instanceof Error ? error.message : 'Не удалось сохранить обложку');
+      }
+    };
+    input.click();
+  });
+  customEl.querySelector('#msgr-profile-edit-cancel')?.addEventListener('click', () => {
+    profileEditOpen = false;
+    paintProfileExtras(userId, true);
+  });
+  const tagWrap = customEl.querySelector('#msgr-profile-tag-wrap');
+  tagWrap?.querySelector('#msgr-profile-tag-btn')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    tagWrap.classList.toggle('open');
+  });
+  tagWrap?.querySelectorAll<HTMLElement>('[data-tag-id]').forEach((opt) => {
+    opt.addEventListener('click', () => {
+      const pick = customEl.querySelector('#msgr-profile-tag-pick') as HTMLInputElement | null;
+      if (pick) pick.value = opt.dataset.tagId || '';
+      const label = tagWrap.querySelector('.stngs-select-value');
+      if (label) label.textContent = opt.textContent || 'Без тега сервера';
+      tagWrap.querySelectorAll('.stngs-select-opt').forEach((node) => node.classList.toggle('selected', node === opt));
+      tagWrap.classList.remove('open');
+    });
+  });
+  applyProfileUserTab();
+}
+
 function resolvePresence(user?: {
   lastSeenAt?: number | null;
   presenceStatus?: string | null;
@@ -1746,7 +2169,10 @@ function resolvePresence(user?: {
   if (isProjectBotUser(user)) return 'online';
   const manual = normalizePresenceStatus(user?.presenceStatus);
   if (manual === 'offline') return 'offline';
-  if (!user?.lastSeenAt || Date.now() - Number(user.lastSeenAt) >= ONLINE_MS) return 'offline';
+  const seenRaw = user?.lastSeenAt;
+  const seenNum = Number(seenRaw);
+  const seen = Number.isFinite(seenNum) && seenNum > 0 ? (seenNum < 1e12 ? seenNum * 1000 : seenNum) : Date.parse(String(seenRaw || ''));
+  if (!seen || Date.now() - seen >= ONLINE_MS) return 'offline';
   return manual;
 }
 
@@ -1843,6 +2269,7 @@ function isDefaultAccountSkin(url: string): boolean {
 
 /** Полная текстура для 3D. Нет своего скина — локальный Steve, он же стоит на аккаунте. */
 async function resolveProfileSkinUrl(user: MessengerUser, live = false): Promise<string> {
+  if (isEchoBotUser(user)) return '';
   if (isProjectBotUser(user)) {
     // skinUrl бота — квадратный аватар чата, не текстура. В 3D всегда стоит скин NameMC.
     return skinImageUrl(PROJECT_BOT_SKIN_URL) || PROJECT_BOT_SKIN_URL;
@@ -1884,6 +2311,9 @@ function avatarUrlSync(user?: MessengerUser | null): string {
   const cached = avatarCache.get(user.id);
   if (cached) return cached;
   // Кастомный аватар бота (не голова со скина)
+  if (isEchoBotUser(user)) {
+    return user.skinUrl ? resolveMsgrMediaUrl(user.skinUrl) : ECHO_BOT_AVATAR;
+  }
   if (isProjectBotUser(user) && user.skinUrl) {
     return resolveMsgrMediaUrl(user.skinUrl);
   }
@@ -1893,6 +2323,14 @@ function avatarUrlSync(user?: MessengerUser | null): string {
 function ensureAvatar(user: MessengerUser): void {
   if (!user?.id) return;
   // Аватар бота — загруженный файл из настроек (skin_url), не кроп скина NameMC
+  if (isEchoBotUser(user)) {
+    const url = user.skinUrl ? resolveMsgrMediaUrl(user.skinUrl) : ECHO_BOT_AVATAR;
+    if (url && avatarCache.get(user.id) !== url) {
+      avatarCache.set(user.id, url);
+      applyAvatarsInDom(user.id);
+    }
+    return;
+  }
   if (isProjectBotUser(user)) {
     const url = user.skinUrl ? resolveMsgrMediaUrl(user.skinUrl) : '';
     if (url && avatarCache.get(user.id) !== url) {
@@ -2512,6 +2950,7 @@ function setPresenceMenuOpen(open: boolean): void {
 
 async function setMyPresenceStatus(status: 'online' | 'busy' | 'dnd' | 'offline'): Promise<void> {
   myPresenceStatus = status;
+  setPresence(status);
   const key = boundAccountKey || accountCacheKey();
   if (key) {
     try {
@@ -3494,8 +3933,8 @@ async function refreshFriendsRail(): Promise<void> {
   renderFriendsList();
 }
 
-export async function openProfileByUserId(userId: string): Promise<void> {
-  await openProfileModal({ userId });
+export async function openProfileByUserId(userId: string, edit = false): Promise<void> {
+  await openProfileModal({ userId, edit });
 }
 
 export async function openProfileByUsername(username: string): Promise<void> {
@@ -4345,28 +4784,20 @@ function syncOpenProfilePresence(): void {
   const profile = openProfileUser;
   const online = isOnline(profile);
   const statusEl = $('msgr-profile-status');
-  if (statusEl) {
-    const p = resolvePresence(profile);
-    statusEl.className = `msgr-profile__status ${online ? 'is-online' : ''}`;
-    if (!online) {
-      statusEl.textContent = formatLastSeen(profile.lastSeenAt);
-    } else if (p === 'busy') {
-      statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.statusBusy'))}`;
-    } else if (p === 'dnd') {
-      statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.statusDnd'))}`;
-    } else {
-      statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.online'))}`;
-    }
-  }
+  if (statusEl) paintProfileStatus(statusEl, profile, isProjectBotUser(profile));
 
-  const lastSeenCard = document.querySelector(
-    '#msgr-profile-rows [data-profile-card="lastSeen"]',
+  const presenceCard = document.querySelector(
+    '#msgr-profile-rows [data-profile-card="presence"]',
   ) as HTMLElement | null;
-  if (lastSeenCard) {
-    const title = lastSeenCard.querySelector('.msgr-profile-card__title');
-    const icon = lastSeenCard.querySelector('.msgr-profile-card__icon');
-    if (title) title.textContent = formatLastSeen(profile.lastSeenAt);
-    if (icon && !icon.querySelector('img')) icon.textContent = online ? 'ON' : 'OFF';
+  if (presenceCard) {
+    const cap = isProjectBotUser(profile) ? { key: 'online' as const, label: 'В сети' } : presenceCaption(profile);
+    const title = presenceCard.querySelector('.msgr-profile-card__title');
+    const icon = presenceCard.querySelector('.msgr-profile-card__icon');
+    if (title) title.textContent = cap.label;
+    if (icon) {
+      icon.className = `msgr-profile-card__icon msgr-profile-card__icon--presence is-${cap.key}`;
+      icon.textContent = '';
+    }
   }
 
   const a = profile.activity;
@@ -4634,8 +5065,8 @@ function showCtx(x: number, y: number, items: { label: string; action: () => voi
   const rect = ctx.getBoundingClientRect();
   const left = Math.min(x, window.innerWidth - rect.width - 8);
   const top = Math.min(y, window.innerHeight - rect.height - 8);
-  ctx.style.left = `${Math.max(8, left)}px`;
-  ctx.style.top = `${Math.max(8, top)}px`;
+  ctx.style.left = `${fixedPx(Math.max(8, left))}px`;
+  ctx.style.top = `${fixedPx(Math.max(8, top))}px`;
   ctx.querySelectorAll('.msgr-ctx__item').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -4877,10 +5308,17 @@ function askGroupCreate(): Promise<{ title: string; memberIds: string[] } | null
   });
 }
 
-function readModalBgHex(): number {
-  const raw = getComputedStyle(document.documentElement).getPropertyValue('--bg-base').trim();
+function readCssHex(name: string): number | null {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const m = raw.match(/^#([0-9a-f]{6})$/i);
-  if (m) return parseInt(m[1], 16);
+  return m ? parseInt(m[1], 16) : null;
+}
+
+function readModalBgHex(): number {
+  const win = document.querySelector('.msgr-profile-window');
+  const raw = win ? getComputedStyle(win).getPropertyValue('--msgr-profile-bg').trim() : '';
+  const match = raw.match(/^#([0-9a-f]{6})$/i);
+  if (match) return parseInt(match[1], 16);
   return PROFILE_BG_FALLBACK;
 }
 
@@ -4938,7 +5376,7 @@ async function ensureProfileViewer(
         autoDetectModel: true,
         idleAnimation: true,
         enableControls: true,
-        antialias: true,
+        antialias: false,
         transparent: false,
         presentation: 'full',
         enableEffects: true,
@@ -5043,14 +5481,21 @@ function profileCardHtml(
   const key = opts?.cardKey ? ` data-profile-card="${host!.escapeHtml(opts.cardKey)}"` : '';
   const value = sub ? `${title} · ${sub}` : title;
   const tip = host!.escapeHtml(bare ? `${label}: ${title}` : value);
+  const presenceIcon =
+    opts?.cardKey === 'presence'
+      ? `<div class="msgr-profile-card__icon msgr-profile-card__icon--presence is-${title === 'Спит' ? 'busy' : title === 'Не беспокоить' ? 'dnd' : title === 'Не в сети' ? 'offline' : 'online'}"></div>`
+      : '';
   return `<div class="msgr-profile-card${clickClass}${bare ? ' is-stat' : ''}"${click}${key}>
-    ${profileCardIconHtml({
-      iconUrl: opts?.iconUrl,
-      iconText: opts?.iconText,
-      title,
-      iconSize: opts?.iconSize,
-      iconColor: opts?.iconColor,
-    })}
+    ${
+      presenceIcon ||
+      profileCardIconHtml({
+        iconUrl: opts?.iconUrl,
+        iconText: opts?.iconText,
+        title,
+        iconSize: opts?.iconSize,
+        iconColor: opts?.iconColor,
+      })
+    }
     <div class="msgr-profile-card__meta">
       ${bare ? '' : `<div class="msgr-profile-card__label">${host!.escapeHtml(label)}</div>`}
       <div class="msgr-profile-card__title" title="${tip}">${host!.escapeHtml(bare ? title : value)}</div>
@@ -5088,7 +5533,7 @@ function renderProfileActionsBar(primaryHtml: string, menuItems: ProfileMenuItem
     ${primaryHtml}
     <div class="msgr-profile__more-wrap">
       <button type="button" class="msgr-profile__more-btn" id="msgr-profile-more" aria-haspopup="menu" aria-expanded="false" title="${host!.escapeHtml(host!.t('msgr.moreActions'))}">
-        <span aria-hidden="true">···</span>
+        ${IC.moreV(16)}
       </button>
       <div class="msgr-profile__more-menu hidden" id="msgr-profile-more-menu" role="menu" aria-hidden="true">${items}</div>
     </div>`;
@@ -5119,11 +5564,6 @@ function bindProfileActionsBar(
 function resolveBuildCardIcon(name: string | null | undefined, hasRealName: boolean): string | null {
   if (!hasRealName || !name) return null;
   return host?.resolveBuildIcon?.(name) || DEFAULT_BUILD_ICON;
-}
-
-function resolveServerCardIcon(name: string | null | undefined, hasRealName: boolean): string | null {
-  if (!hasRealName || !name) return null;
-  return host?.resolveServerIcon?.(name) || DEFAULT_SERVER_ICON;
 }
 
 function askPromptText(opts: {
@@ -5331,6 +5771,8 @@ function askPromptText(opts: {
 function closeProfileModal(): void {
   setProfileMoreMenuOpen(false);
   openProfileUser = null;
+  profileEditOpen = false;
+  clearProfileSocialChrome();
   document.querySelector('.msgr-profile-window')?.classList.remove('is-user-feed', 'is-bot');
   disposeProfileViewer();
   closeOverlay('modal-msgr-profile');
@@ -5366,21 +5808,18 @@ function renderProfileStats(stats: {
   box.innerHTML = `${profileStatCard([posts, followers, following])}${profileStatCard([friends, likes])}`;
 }
 
-function upsertFollowButton(actionsEl: HTMLElement, following: boolean, friends: boolean): void {
-  const existing = actionsEl.querySelector('[data-act="follow"], [data-act="unfollow"]');
-  if (friends) {
-    existing?.remove();
-    return;
-  }
-  let btn = existing as HTMLButtonElement | null;
-  if (!btn) {
-    btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'stngs-btn ghost';
-    actionsEl.insertBefore(btn, actionsEl.firstChild);
-  }
+function upsertFollowMenuItem(actionsEl: HTMLElement, following: boolean, friends: boolean): void {
+  const menu = actionsEl.querySelector('#msgr-profile-more-menu');
+  if (!menu) return;
+  menu.querySelector('[data-act="follow"], [data-act="unfollow"]')?.remove();
+  if (friends) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'msgr-profile__more-item';
+  btn.setAttribute('role', 'menuitem');
   btn.setAttribute('data-act', following ? 'unfollow' : 'follow');
   btn.textContent = following ? 'Вы подписаны' : 'Подписаться';
+  menu.insertBefore(btn, menu.firstChild);
 }
 
 async function paintProfileSocial(profileId: string, actionsEl: HTMLElement, self: boolean): Promise<void> {
@@ -5389,7 +5828,7 @@ async function paintProfileSocial(profileId: string, actionsEl: HTMLElement, sel
   if (!stats || openProfileUser?.id !== profileId) return;
   renderProfileStats(stats);
   if (!self) {
-    upsertFollowButton(actionsEl, Boolean(stats.followedByMe), stats.friendship === 'friends');
+    upsertFollowMenuItem(actionsEl, Boolean(stats.followedByMe), stats.friendship === 'friends');
   }
 }
 
@@ -5414,32 +5853,39 @@ async function fillDmProfile(
   const profileWin = document.querySelector('.msgr-profile-window');
   profileWin?.classList.toggle('is-user-feed', !isBot);
   profileWin?.classList.toggle('is-bot', isBot);
+  setProfileTabsVisible(false);
   const statsEl = $('msgr-profile-stats');
   if (isBot && statsEl) {
     statsEl.hidden = true;
     statsEl.innerHTML = '';
   }
-  const badgeProvider = isBot ? 'bot' : profile.provider;
   titleEl.textContent = profile.username;
+  // У ника оставляем только галочку: тип аккаунта уже есть в карточке, значки — ниже.
   badgesEl.innerHTML =
     (isBot
       ? `<img class="cv2-bot" src="../../assets/newchatV2/Bot.svg" width="18" height="18" alt="" title="Бот" draggable="false">`
-      : `<span class="msgr-badge ${providerClass(badgeProvider)}">${host.escapeHtml(providerLabel(badgeProvider))}</span>`) +
+      : '') +
     (profile.verified
       ? `<img class="msgr-verified" src="../../assets/icons/verify.svg" width="18" height="18" alt="" title="Verified">`
       : '');
-  avatarEl.innerHTML = avatarImgHtml(profile, 44, profile.username.slice(0, 1));
+  avatarEl.innerHTML = avatarImgHtml(profile, 56, profile.username.slice(0, 1));
   const online = isBot ? true : isOnline(profile);
-  const p = isBot ? 'online' : resolvePresence(profile);
-  statusEl.className = `msgr-profile__status ${online ? 'is-online' : ''}`;
-  if (!online) {
-    statusEl.textContent = formatLastSeen(profile.lastSeenAt);
-  } else if (p === 'busy') {
-    statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.statusBusy'))}`;
-  } else if (p === 'dnd') {
-    statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.statusDnd'))}`;
-  } else {
-    statusEl.innerHTML = `<span class="msgr-profile__status-dot"></span>${host.escapeHtml(host.t('msgr.online'))}`;
+  paintProfileStatus(statusEl, profile, isBot);
+  if (isBot) clearProfileSocialChrome();
+  else {
+    paintProfileSocialChrome(profile.id);
+    paintProfileExtras(profile.id, Boolean(me?.id && me.id === profile.id));
+    void ensureUserSocial(profile.id, true).then(() => {
+      if (openProfileUser?.id === profile.id) {
+        paintProfileSocialChrome(profile.id);
+        paintProfileExtras(profile.id, Boolean(me?.id && me.id === profile.id));
+      }
+    });
+  }
+  const loginEl = $('msgr-profile-login');
+  if (loginEl) {
+    loginEl.hidden = false;
+    loginEl.textContent = `@${profile.username}`;
   }
 
   if (isBot) {
@@ -5452,17 +5898,21 @@ async function fillDmProfile(
           cardKey: 'locator',
         })
       : '';
+    const echo = isEchoBotUser(profile);
+    const bannerTitle = echo ? host.t('msgr.echoProfileTitle') : host.t('msgr.botProfileTitle');
+    const bannerText = echo ? host.t('msgr.echoProfileDesc') : host.t('msgr.botProfileDesc');
+    const accountId = echo ? ECHO_BOT_UACC_ID : PROJECT_BOT_UACC_ID;
     rowsEl.innerHTML =
       `<div class="msgr-profile-bot-banner">
-        <div class="msgr-profile-bot-banner__title">${host.escapeHtml(host.t('msgr.botProfileTitle'))}</div>
-        <div class="msgr-profile-bot-banner__text">${host.escapeHtml(host.t('msgr.botProfileDesc'))}</div>
+        <div class="msgr-profile-bot-banner__title">${host.escapeHtml(bannerTitle)}</div>
+        <div class="msgr-profile-bot-banner__text">${host.escapeHtml(bannerText)}</div>
       </div>` +
-      profileCardHtml(host.t('msgr.profileLastSeen'), host.t('msgr.online'), host.t('msgr.botAlwaysOnline'), {
-        iconText: 'ON',
-        cardKey: 'lastSeen',
+      profileCardHtml('Статус', 'В сети', host.t('msgr.botAlwaysOnline'), {
+        iconText: '',
+        cardKey: 'presence',
       }) +
       locatorCard +
-      profileCardHtml(host.t('msgr.profileAccountType'), host.t('msgr.botAccountType'), PROJECT_BOT_UACC_ID, {
+      profileCardHtml(host.t('msgr.profileAccountType'), host.t('msgr.botAccountType'), accountId, {
         iconUrl: ICON_UACC,
         iconSize: 24,
       }) +
@@ -5491,34 +5941,24 @@ async function fillDmProfile(
     membersEl.hidden = false;
     membersEl.innerHTML = '';
     setProfileTabsVisible(false);
-    setProfileSkinPanel('dm');
-    if (fallback) fallback.textContent = '';
-    await ensureProfileViewer(await resolveProfileSkinUrl(profile), true, profile.uuid);
+    // У Echo нет скина: остаётся только левый сектор карточки.
+    if (echo) setProfileSkinPanel('hidden');
+    else {
+      setProfileSkinPanel('dm');
+      if (fallback) fallback.textContent = '';
+      await ensureProfileViewer(await resolveProfileSkinUrl(profile), true, profile.uuid);
+    }
 
-    actionsEl.innerHTML = '';
-    actionsEl.hidden = true;
-    return;
-  }
-
+    // Дальше те же кнопки чата, звонка и меню, что у обычного профиля.
+  } else {
   const a = profile.activity;
   const playingTitle = a?.playing && a.build ? a.build : host.t('msgr.profileIdle');
   const playingSub =
     a?.playing && a.build ? [a.version, a.loader, a.server].filter(Boolean).join(' · ') : '';
-  const favRaw = profile.favoriteBuild || null;
-  const fav = favRaw || host.t('msgr.profileNoFavorite');
-  const favSub =
-    favRaw && profile.favoriteBuildCount
-      ? host.t('msgr.profileFavoriteCount', { n: String(profile.favoriteBuildCount) })
-      : undefined;
-  const lastBuildRaw = profile.lastBuild || (!a?.playing && a?.build) || null;
-  const lastBuild = lastBuildRaw || host.t('msgr.profileNoData');
-  const lastBuildSub = profile.lastBuildMeta || undefined;
-  const lastServerRaw = profile.lastServer || (!a?.playing && a?.server) || null;
-  const lastServer = lastServerRaw || host.t('msgr.profileNoServer');
-  const lastServerSub = profile.lastServerMeta || undefined;
   const accountTitle = providerLabelFull(profile.provider);
   const accountSub = shortUuid(profile.uuid);
-  const playingIcon = a?.playing && a.build ? resolveBuildCardIcon(a.build, true) : null;
+  const playingIcon = a?.playing && a.build ? resolveBuildCardIcon(a.build, true) : ICON_IDLE_GAME;
+  const cap = presenceCaption(profile);
   const locator = locatorColorFromUuid(profile.uuid);
   const locatorHex = locator ? `#${locator.renderedHex.toUpperCase()}` : '';
   const locatorCard = locator
@@ -5529,26 +5969,15 @@ async function fillDmProfile(
       })
     : '';
   rowsEl.innerHTML =
-    profileCardHtml(host.t('msgr.profileLastSeen'), formatLastSeen(profile.lastSeenAt), undefined, {
-      iconText: online ? 'ON' : 'OFF',
-      cardKey: 'lastSeen',
+    profileCardHtml('Статус', cap.label, undefined, {
+      iconText: '',
+      cardKey: 'presence',
     }) +
     profileCardHtml(host.t('msgr.profilePlayingNow'), playingTitle, playingSub || undefined, {
       iconUrl: playingIcon,
       iconText: playingTitle,
+      iconSize: a?.playing && a.build ? undefined : 18,
       cardKey: 'playing',
-    }) +
-    profileCardHtml(host.t('msgr.profileLastBuild'), String(lastBuild), lastBuildSub, {
-      iconUrl: resolveBuildCardIcon(String(lastBuildRaw || ''), Boolean(lastBuildRaw)),
-      iconText: String(lastBuild),
-    }) +
-    profileCardHtml(host.t('msgr.profileLastServer'), String(lastServer), lastServerSub, {
-      iconUrl: resolveServerCardIcon(String(lastServerRaw || ''), Boolean(lastServerRaw)),
-      iconText: String(lastServer),
-    }) +
-    profileCardHtml(host.t('msgr.profileFavorite'), fav, favSub, {
-      iconUrl: resolveBuildCardIcon(favRaw, Boolean(favRaw)),
-      iconText: fav,
     }) +
     locatorCard +
     profileCardHtml(host.t('msgr.profileAccountType'), accountTitle, accountSub, {
@@ -5566,7 +5995,9 @@ async function fillDmProfile(
 
   const postsBox = document.getElementById('msgr-profile-posts');
   if (postsBox) postsBox.innerHTML = `<div class="sf-empty">Загрузка…</div>`;
-  void fetchUserSocialPosts(profile.id).then((posts) => {
+  void fetchUserSocialPosts(profile.id).then(async (posts) => {
+    const ids = [...new Set(posts.map((post) => post.author?.user?.id).filter(Boolean))] as string[];
+    await Promise.all(ids.map((id) => ensureUserSocial(id)));
     const box = document.getElementById('msgr-profile-posts');
     if (!box || openProfileUser?.id !== profile.id) return;
     box.innerHTML = renderUserPostsHtml(posts);
@@ -5592,17 +6023,20 @@ async function fillDmProfile(
   if (fallback) fallback.textContent = '';
   profileSkinCheckedAt = Date.now();
   await ensureProfileViewer(await loadProfileSkin(profile, true), online, profile.uuid);
+  }
 
   const blocked = Boolean(profile.blockedByMe);
   const fs = String(profile.friendship || 'none');
   const canJoin =
+    !isBot &&
     fs === 'friends' &&
     Boolean(
       (profile.activity?.playing && profile.activity?.hosting && profile.activity?.worldShare !== false && profile.activity?.serverHost) ||
         (lastGameInvite && lastGameInvite.from.id === profile.id),
     );
+  const self = Boolean(me?.id && me.id === profile.id);
   const menuItems: ProfileMenuItem[] = [];
-  if (!blocked) {
+  if (!self && !blocked) {
     if (fs === 'friends') menuItems.push({ act: 'unfriend', label: host.t('msgr.friendRemove') });
     else if (fs === 'outgoing') menuItems.push({ act: 'cancel-friend', label: host.t('msgr.friendCancel') });
     else if (fs === 'incoming') {
@@ -5610,6 +6044,11 @@ async function fillDmProfile(
       menuItems.push({ act: 'decline-friend', label: host.t('msgr.friendDecline') });
     } else menuItems.push({ act: 'add-friend', label: host.t('msgr.friendAdd') });
   }
+  if (!self) {
+    menuItems.push({ act: 'write', label: host.t('msgr.actionWrite') });
+    menuItems.push({ act: 'call', label: 'Позвонить' });
+  }
+  if (canJoin) menuItems.push({ act: 'join-game', label: host.t('msgr.joinPlay') });
   menuItems.push({ act: 'copy-name', label: host.t('msgr.actionCopyUsername') });
   if (conv) {
     menuItems.push({
@@ -5627,20 +6066,32 @@ async function fillDmProfile(
       label: host.t(isConvPinned(conv.id) ? 'msgr.actionUnpin' : 'msgr.actionPin'),
     });
   }
-  menuItems.push({
-    act: 'block',
-    label: host.t(blocked ? 'msgr.actionUnblock' : 'msgr.actionBlock'),
-  });
+  if (!self) {
+    menuItems.push({
+      act: 'block',
+      label: host.t(blocked ? 'msgr.actionUnblock' : 'msgr.actionBlock'),
+    });
+  }
   if (conv) menuItems.push({ act: 'hide', label: host.t('msgr.actionDeleteChat'), danger: true });
 
-  const primaryBtns = [
-    canJoin
-      ? `<button type="button" class="stngs-btn primary" data-act="join-game">${host.escapeHtml(host.t('msgr.joinPlay'))}</button>`
-      : '',
-    `<button type="button" class="stngs-btn ${canJoin ? 'ghost' : 'primary'}" data-act="write">${host.escapeHtml(host.t('msgr.actionWrite'))}</button>`,
-  ]
-    .filter(Boolean)
-    .join('');
+  const friendAct = fs === 'incoming' ? 'accept-friend' : fs === 'outgoing' ? 'cancel-friend' : fs === 'friends' ? '' : 'add-friend';
+  const friendTip = fs === 'incoming' ? host.t('msgr.friendAccept') : fs === 'outgoing' ? host.t('msgr.friendCancel') : host.t('msgr.friendAdd');
+  const primaryBtns = self
+    ? ''
+    : [
+        !blocked && friendAct
+          ? `<button type="button" class="msgr-profile__iconbtn" data-act="${friendAct}" title="${host.escapeHtml(friendTip)}">${IC.addFriend(16)}</button>`
+          : '',
+        !blocked
+          ? `<button type="button" class="msgr-profile__iconbtn" data-act="call" title="Позвонить">${IMG.call(16)}</button>`
+          : '',
+        `<button type="button" class="msgr-profile__iconbtn" data-act="write" title="${host.escapeHtml(host.t('msgr.actionWrite'))}">${IC.chat(16)}</button>`,
+        canJoin
+          ? `<button type="button" class="msgr-profile__iconbtn" data-act="join-game" title="${host.escapeHtml(host.t('msgr.joinPlay'))}">${IC.compass(16)}</button>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('');
 
   actionsEl.hidden = false;
   actionsEl.innerHTML = renderProfileActionsBar(primaryBtns, menuItems);
@@ -5658,22 +6109,43 @@ async function fillDmProfile(
         toast(host!.t('msgr.joinFailed', { msg: relayErrMsg('address') }));
         return;
       }
-      if (profile.activity?.build) {
-        toast(host!.t('msgr.joinBuildHint', { name: profile.activity.build }));
-      }
-      await host.launchJoinServer(
-        {
-          ip: hostPort.ip,
-          port: hostPort.port,
-          name: profile.activity?.serverName || profile.username,
-        },
-        { buildName: profile.activity?.build, gameVersion: profile.activity?.version },
-      );
+      const relay = !/^(10\.|192\.168\.|127\.|localhost|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(hostPort.ip);
+      await joinFromInvite({
+        mode: relay ? 'relay' : 'direct',
+        publicHost: relay ? hostPort.ip : null,
+        publicPort: relay ? hostPort.port : null,
+        host: relay ? null : hostPort.ip,
+        port: relay ? null : hostPort.port,
+        serverName: profile.activity?.serverName || profile.username,
+        buildName: profile.activity?.build || null,
+        gameVersion: profile.activity?.version || null,
+        loader: profile.activity?.loader || null,
+        shareId: profile.activity?.shareId || null,
+        from: { id: profile.id, username: profile.username },
+        ts: Date.now(),
+      });
       return;
     }
     if (act === 'write') {
       closeProfileModal();
+      const uid = chatPeerId(profile.id);
+      document.querySelector<HTMLElement>('.tab-btn[data-tab="messenger"]')?.click();
+      if (uid) await openDm(uid);
+      else await startDm(profile.id);
+      return;
+    }
+    if (act === 'call') {
+      closeProfileModal();
+      const uid = chatPeerId(profile.id);
+      document.querySelector<HTMLElement>('.tab-btn[data-tab="messenger"]')?.click();
+      if (uid) {
+        await openDm(uid);
+        await callStart(uid);
+        return;
+      }
       await startDm(profile.id);
+      const dm = conversations.find((c) => c.type === 'dm' && c.peer?.id === profile.id);
+      if (dm) await startDmCall(dm.id, profile.id, profile.username);
       return;
     }
     if (act === 'follow' || act === 'unfollow') {
@@ -5785,12 +6257,14 @@ async function fillDmProfile(
       renderMessages();
     }
   });
-  void paintProfileSocial(profile.id, actionsEl, Boolean(me?.id && me.id === profile.id));
+  if (!isBot) void paintProfileSocial(profile.id, actionsEl, self);
 }
 
-async function openProfileModal(opts?: { userId?: string }): Promise<void> {
+async function openProfileModal(opts?: { userId?: string; edit?: boolean }): Promise<void> {
   const conv = conversations.find((c) => c.id === activeId);
   if (!host) return;
+  profileEditOpen = Boolean(opts?.edit);
+  profileUserTab = 'main';
   const overlay = $('modal-msgr-profile');
   const titleEl = $('msgr-profile-title');
   const badgesEl = $('msgr-profile-badges');
@@ -5850,6 +6324,7 @@ async function openProfileModal(opts?: { userId?: string }): Promise<void> {
 
   // Группа
   openProfileUser = null;
+  clearProfileSocialChrome();
   document.querySelector('.msgr-profile-window')?.classList.remove('is-user-feed', 'is-bot');
   const statsEl = $('msgr-profile-stats');
   if (statsEl) {
@@ -5864,6 +6339,7 @@ async function openProfileModal(opts?: { userId?: string }): Promise<void> {
     ? `<span class="msgr-badge msgr-badge--project">${host.escapeHtml(host.t('msgr.projectChatBadge'))}</span>`
     : `<span class="msgr-badge msgr-badge--group">${host.escapeHtml(host.t('msgr.group'))}</span>`;
   avatarEl.innerHTML = groupAvatarHtml(conv, 44);
+  avatarEl.classList.remove('is-online', 'is-busy', 'is-dnd', 'is-offline');
   statusEl.className = 'msgr-profile__status';
   statusEl.textContent = groupOnlineMembersLabel(conv);
 
@@ -6579,9 +7055,9 @@ function onRealtimePayload(eventName: string, data: any): void {
   if (eventName === 'friend') {
     if (railTab !== 'chats') void refreshFriendsRail();
     if (data?.type === 'request' && data?.from?.username) {
-      toast(host?.t('msgr.friendIncomingToast', { name: data.from.username }) || 'Friend request');
+      if (myPresenceStatus === 'online') toast(host?.t('msgr.friendIncomingToast', { name: data.from.username }) || 'Friend request');
     } else if (data?.type === 'accepted' && data?.from?.username) {
-      toast(host?.t('msgr.friendAcceptedToast', { name: data.from.username }) || 'Friend accepted');
+      if (myPresenceStatus === 'online') toast(host?.t('msgr.friendAcceptedToast', { name: data.from.username }) || 'Friend accepted');
     }
     return;
   }
@@ -6589,6 +7065,7 @@ function onRealtimePayload(eventName: string, data: any): void {
     applyActivityToUsers(data.userId, data);
     if (me?.id === data.userId && data.presenceStatus) {
       myPresenceStatus = normalizePresenceStatus(data.presenceStatus);
+      setPresence(myPresenceStatus);
       renderPresence(myPresenceStatus === 'offline' ? 'offline' : 'online');
     }
     return;
@@ -6694,16 +7171,28 @@ function onRealtimePayload(eventName: string, data: any): void {
   }
 }
 
+let streamHost = '';
+
 function disconnectStream(): void {
   if (stream) {
     stream.close();
     stream = null;
   }
   streamToken = null;
+  streamHost = '';
 }
 
 function isStreamAlive(): boolean {
   return Boolean(stream && stream.readyState !== EventSource.CLOSED);
+}
+
+// POST /signals из чатов уходит через Rust на хост, который вшили при старте.
+// getApiBase после смены края может указывать на другой сервер: звонок туда не доходит, ответный сигнал теряется.
+function messengerStreamBase(): string {
+  const injected = (window as unknown as { __UC_API_BASE?: string }).__UC_API_BASE;
+  const fromHost = (window as unknown as { electronAPI?: { apiBase?: string } }).electronAPI?.apiBase;
+  const pinned = String(injected || fromHost || '').trim().replace(/\/+$/, '');
+  return pinned || getApiBase();
 }
 
 function connectStream(token: string): void {
@@ -6711,16 +7200,19 @@ function connectStream(token: string): void {
     disconnectStream();
     return;
   }
-  // Тот же токен и живой SSE — не пересоздаём (иначе «переподключение» при каждом заходе во вкладку)
-  if (streamToken === token && isStreamAlive()) return;
+  const base = messengerStreamBase();
+  // Тот же токен, тот же хост и живой SSE — не пересоздаём
+  if (streamToken === token && streamHost === base && isStreamAlive()) return;
 
   disconnectStream();
   streamToken = token;
-  const url = `${getApiBase()}/api/messenger/stream?token=${encodeURIComponent(token)}`;
+  streamHost = base;
+  const url = `${base}/api/messenger/stream?token=${encodeURIComponent(token)}`;
   try {
     stream = new EventSource(url);
   } catch {
     streamToken = null;
+    streamHost = '';
     return;
   }
   const handle = (eventName: string) => (ev: MessageEvent) => {
@@ -6749,6 +7241,7 @@ function connectStream(token: string): void {
   stream.addEventListener('signal', handle('signal'));
   stream.addEventListener('voice', handle('voice'));
   stream.addEventListener('channels', handle('channels'));
+  stream.addEventListener('social', handle('social'));
   const source = stream;
   source.onopen = () => {
     streamRetries = 0;
@@ -7710,7 +8203,7 @@ export async function ensureMessengerTab(force = false): Promise<void> {
   syncChatsScreen({
     req,
     token: sessionToken,
-    me: { id: me.id, username: me.username || '', uuid: me.uuid, skinUrl: me.skinUrl },
+    me: { id: me.id, username: me.username || '', uuid: me.uuid, skinUrl: me.skinUrl, presenceStatus: myPresenceStatus, verified: Boolean(me.verified), staff: Boolean(me.staff) },
     openProfile: (userId) => {
       void openProfileByUserId(userId);
     },
@@ -7791,12 +8284,15 @@ async function syncLauncherStats(): Promise<void> {
 
 export function notifyMessengerGameStopped(): void {
   lastDetectedLanPort = null;
+  lastRelayError = '';
+  relayBusy = false;
   void stopHostRelayShare();
   updateSharePanel();
 }
 
 export function initMessenger(h: MessengerHost): void {
   host = h;
+  bindBadgeCards();
 }
 
 export function disposeMessenger(): void {

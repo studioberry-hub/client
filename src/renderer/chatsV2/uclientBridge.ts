@@ -3,9 +3,11 @@
 import { getApiBase } from '../../shared/apiBase';
 import { cropWornHead, isFinishedHeadUrl, isWornTexture, resolveWornSkinUrl, type SkinLookup } from '../worn-skin';
 import { initChats } from './index';
-import { S, invalidate, loadDetail, loadLists, loadMembers } from './store';
+import { S, invalidate, loadDetail, loadLists, loadMembers, roomById } from './store';
+import { openFriends, openGroup } from './nav';
 import { noteActivity, noteInviteEnded } from './worlds';
 import { onWs } from './ws';
+import { loadSocial } from './social';
 import type { ChatsApi, ChatsController } from './types';
 
 type Req = (
@@ -13,7 +15,7 @@ type Req = (
   opts?: { method?: string; body?: unknown; query?: Record<string, string | number | undefined> },
 ) => Promise<any>;
 
-type Me = { id: string; username: string; uuid?: string; skinUrl?: string | null };
+type Me = { id: string; username: string; uuid?: string; skinUrl?: string | null; presenceStatus?: string | null; verified?: boolean; staff?: boolean };
 
 export type ChatsScreenSession = {
   req: Req;
@@ -174,6 +176,7 @@ function cropHead(textureUrl: string): Promise<string> {
 }
 
 const headQueued = new Set<string>();
+const headTries = new Map<string, number>();
 let headSlots = 0;
 const headWait: Array<() => void> = [];
 
@@ -221,7 +224,17 @@ function queueHead(user: { id?: string; provider?: string; uuid?: string; userna
       if (texture && isFinishedHeadUrl(texture)) png = texture;
       else if (texture) png = await cropHead(texture);
     }
-    if (!png) return;
+    if (!png) {
+      // Пустой кроп не должен навсегда закрывать id: следующий заход или повтор подтянет лицо.
+      headQueued.delete(id);
+      const n = headTries.get(id) || 0;
+      if (n < 2) {
+        headTries.set(id, n + 1);
+        window.setTimeout(() => queueHead(user), 600);
+      }
+      return;
+    }
+    headTries.delete(id);
     faces.set(id, png);
     const n = toNum.get(id);
     if (n) {
@@ -234,7 +247,8 @@ function queueHead(user: { id?: string; provider?: string; uuid?: string; userna
       for (const dm of S.dms) if (strOf(dm.peer_id) === id) dm.peer_avatar_url = png;
     }
     if (id === meId) S.me.avatar = png;
-    invalidate('rail', 'sidebar', 'feed', 'aside', 'header');
+    if (n) window.dispatchEvent(new CustomEvent('cv2-face', { detail: { uid: n, url: png } }));
+    // Голова подставляется в уже нарисованные аватары. Пересборка списков и ленты гасит клики и мигает картинками.
   })();
 }
 
@@ -243,11 +257,56 @@ function faceOf(user: { id?: string; uuid?: string; username?: string; skinUrl?:
   return (user?.id && faces.get(user.id)) || '';
 }
 
+const seenAt = new Map<number, number>();
+const statusAt = new Map<number, string>();
+let presenceSweep = 0;
+
+/** lastSeenAt приходит числом, строкой миллисекунд или датой. Секунды тоже бывают. */
+function seenMs(raw: unknown): number {
+  if (raw == null || raw === '') return 0;
+  const numeric = typeof raw === 'number' ? raw : /^\d+$/.test(String(raw).trim()) ? Number(raw) : NaN;
+  if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? numeric * 1000 : numeric;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function noteSeen(u: any): void {
+  if (!u?.id) return;
+  const n = idOf(u.id);
+  if (!n) return;
+  const seen = seenMs(u.lastSeenAt);
+  if (seen > (seenAt.get(n) || 0)) seenAt.set(n, seen);
+  if (u.presenceStatus != null) {
+    const st = String(u.presenceStatus).toLowerCase();
+    if (st === 'busy' || st === 'dnd' || st === 'offline' || st === 'online') statusAt.set(n, st);
+  }
+}
+
 function rememberUser(u: any): void {
   if (!u?.id) return;
   names.set(u.id, String(u.username || names.get(u.id) || 'user'));
   queueHead(u);
   noteBot(u);
+  noteSeen(u);
+  const n = idOf(u.id);
+  const prev = S.users.get(n);
+  const st = String(u.presenceStatus || prev?.presenceStatus || statusAt.get(n) || 'online').toLowerCase();
+  const presenceStatus = st === 'busy' || st === 'dnd' || st === 'offline' || st === 'online' ? st : 'online';
+  if (prev) {
+    if (u.presenceStatus != null) prev.presenceStatus = presenceStatus;
+    if (u.verified != null) prev.verified = Boolean(u.verified);
+    if (u.staff != null) prev.staff = Boolean(u.staff);
+  } else if (u.username) {
+    S.users.set(n, {
+      id: n,
+      username: String(u.username),
+      avatar_url: faces.get(String(u.id)) || null,
+      presenceStatus,
+      // Пока сайт не прислал флаг, галочку не считаем выданной
+      verified: u.verified != null ? Boolean(u.verified) : undefined,
+      staff: u.staff != null ? Boolean(u.staff) : undefined,
+    });
+  }
 }
 
 function nameOf(id: string): string {
@@ -256,15 +315,65 @@ function nameOf(id: string): string {
 
 const ONLINE_MS = 2 * 60 * 1000;
 
-/** Как в старом мессенджере: зелёная точка только если человек был в сети недавно. */
+/** Зелёная точка, если человек был в сети недавно. Пустой снимок не стирает уже известный lastSeen. */
 function userLive(u: any): boolean {
   if (!u) return false;
   if (isBotRaw(u)) return true;
-  const manual = String(u.presenceStatus || '').toLowerCase();
+  const n = u.id != null ? idOf(u.id) : 0;
+  const manual = String(u.presenceStatus || (n ? statusAt.get(n) : '') || '').toLowerCase();
   if (manual === 'offline') return false;
-  const seen = Number(u.lastSeenAt);
-  if (!Number.isFinite(seen) || seen <= 0 || Date.now() - seen >= ONLINE_MS) return false;
+  const seen = Math.max(seenMs(u.lastSeenAt), n ? seenAt.get(n) || 0 : 0);
+  if (!seen || Date.now() - seen >= ONLINE_MS) return false;
   return true;
+}
+
+function applyLive(uid: number): void {
+  if (!uid) return;
+  const user = S.users.get(uid);
+  if (user?.bot) {
+    S.online.add(uid);
+    return;
+  }
+  const manual = String(user?.presenceStatus || statusAt.get(uid) || '').toLowerCase();
+  const seen = seenAt.get(uid) || 0;
+  const live = manual !== 'offline' && seen > 0 && Date.now() - seen < ONLINE_MS;
+  if (live) S.online.add(uid);
+  else S.online.delete(uid);
+}
+
+function patchCachedPresence(userId: string, data: any): void {
+  const touch = (user: any) => {
+    if (!user || String(user.id) !== userId) return;
+    if (data.lastSeenAt != null) user.lastSeenAt = data.lastSeenAt;
+    if (data.presenceStatus != null) user.presenceStatus = data.presenceStatus;
+  };
+  for (const conv of convById.values()) {
+    touch(conv.peer);
+    for (const member of conv.members || []) touch(member);
+  }
+}
+
+function notePresenceUi(uid: number): void {
+  window.dispatchEvent(new CustomEvent('cv2-presence', { detail: { uid } }));
+  const view = S.view;
+  // Открытый список участников правится на месте. Полная перерисовка сбрасывает прокрутку и аватары.
+  if (view.kind === 'server' || view.kind === 'group') invalidate('sidebar', 'rail');
+  else invalidate('sidebar', 'aside', 'rail', 'main');
+}
+
+function sweepPresence(): void {
+  const changed: number[] = [];
+  for (const uid of [...S.online]) {
+    const before = S.online.has(uid);
+    applyLive(uid);
+    if (before !== S.online.has(uid)) changed.push(uid);
+  }
+  for (const uid of changed) notePresenceUi(uid);
+}
+
+function startPresenceSweep(): void {
+  if (presenceSweep) return;
+  presenceSweep = window.setInterval(sweepPresence, 20000);
 }
 
 function iso(ms: unknown): string {
@@ -323,7 +432,8 @@ function toMessage(m: any, convId: string, channelId: string | null): Record<str
   msgMeta.set(num, { convId, at });
   rememberUser({ id: m.senderId, username: m.senderUsername || nameOf(m.senderId) });
   const reply = m.replyTo;
-  const att = m.attachment;
+  if (reply?.senderId) rememberUser({ id: reply.senderId, username: reply.senderUsername || nameOf(reply.senderId) });
+  const att = m.deleted ? null : m.attachment;
   const attUrl =
     att && token
       ? `${getApiBase()}/api/messenger/messages/${encodeURIComponent(m.id)}/attachment?token=${encodeURIComponent(token)}`
@@ -340,7 +450,8 @@ function toMessage(m: any, convId: string, channelId: string | null): Record<str
     sender_id: idOf(m.senderId),
     sender_username: m.senderUsername || nameOf(m.senderId),
     sender_avatar_url: faces.get(m.senderId) || null,
-    text: String(m.body || ''),
+    text: m.deleted ? '' : String(m.body || ''),
+    deleted: Boolean(m.deleted),
     created_at: iso(at),
     channel_id: textChannelId(convId, channelId),
     room_id: idOf(convId),
@@ -350,22 +461,60 @@ function toMessage(m: any, convId: string, channelId: string | null): Record<str
     attachment_mime: att?.mime || null,
     reply_to_id: reply?.id ? idOf(reply.id) : null,
     reply_to: reply
-      ? { id: idOf(reply.id), sender_username: nameOf(reply.senderId), text: String(reply.body || '') }
+      ? {
+          id: idOf(reply.id),
+          sender_id: reply.senderId ? idOf(reply.senderId) : null,
+          sender_username: reply.senderUsername || (reply.senderId ? nameOf(reply.senderId) : '?'),
+          sender_avatar_url: reply.senderId ? faces.get(reply.senderId) || null : null,
+          deleted: Boolean(reply.deleted),
+          text: reply.deleted ? '' : String(reply.body || reply.attachment?.name || ''),
+          created_at: reply.createdAt ? iso(Number(reply.createdAt)) : null,
+        }
       : null,
     reactions,
     is_pinned: Boolean(m.pinned),
     edited_at: m.editedAt ? iso(Number(m.editedAt)) : null,
     kind: m.kind || 'text',
     meta: m.meta && typeof m.meta === 'object' ? m.meta : null,
+    is_system: m.kind === 'system',
   };
+}
+
+/** Название личной группы клиент собирает из имён друзей через запятую. */
+function titleLooksLikeDmGroup(c: any): boolean {
+  const parts = String(c?.title || '')
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length < 2) return false;
+  const names = (c?.members || []).map((m: any) => String(m?.username || '').trim().toLowerCase()).filter(Boolean);
+  let hits = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    const exact = names.includes(part);
+    const cut = i === parts.length - 1 && part.length >= 2 && names.some((name: string) => name.startsWith(part));
+    if (exact || cut) hits += 1;
+  }
+  return hits >= 2;
+}
+
+/** Личная группа и сервер на сайте оба type=group. Чат проекта всегда сервер. */
+function roomKind(c: any): 'group' | 'server' {
+  if (c?.isProject) return 'server';
+  const marked = String(c?.spaceKind || '');
+  if (marked === 'group' || marked === 'server') return marked;
+  if (c?.description || c?.avatarUrl || c?.coverUrl || c?.groupBuildName) return 'server';
+  if ((c?.members || []).length > 10) return 'server';
+  return titleLooksLikeDmGroup(c) ? 'group' : 'server';
 }
 
 function toRoom(c: any): any {
   const last = c.lastMessage;
+  const kind = roomKind(c);
   return {
     id: idOf(c.id),
-    name: c.title || 'Сервер',
-    kind: 'server',
+    name: c.title || (kind === 'group' ? 'Группа' : 'Сервер'),
+    kind,
     description: c.description || null,
     creator_id: c.createdBy ? idOf(c.createdBy) : null,
     site_id: c.id,
@@ -420,10 +569,11 @@ function toDetail(c: any, channels: any[]): any {
   const voice = (channels || []).filter((ch) => ch.kind === 'voice');
   const general = text.find((ch) => ch.slug === 'general') || text[0];
   const cats = catsByConv.get(c.id) || [];
+  const kind = roomKind(c);
   return {
     id: idOf(c.id),
-    name: c.title || 'Сервер',
-    kind: 'server',
+    name: c.title || (kind === 'group' ? 'Группа' : 'Сервер'),
+    kind,
     description: c.description || null,
     creator_id: c.createdBy ? idOf(c.createdBy) : c.myRole === 'owner' ? idOf(meId) : null,
     avatar_url: c.avatarUrl || null,
@@ -441,6 +591,7 @@ function toDetail(c: any, channels: any[]): any {
       overwrites: mapOverwrites(ch.permissionOverwrites),
       category_id: ch.categoryId ? idOf(ch.categoryId) : null,
       site_id: String(ch.id || ''),
+      banner_url: ch.bannerUrl || null,
     })),
     voice_channels: voice.map((ch: any, i: number) => ({
       id: idOf(ch.id),
@@ -450,7 +601,11 @@ function toDetail(c: any, channels: any[]): any {
       user_limit: Number(ch.userLimit) || 0,
       bitrate: Number(ch.bitrate) || 0,
       overwrites: mapOverwrites(ch.permissionOverwrites),
-      member_ids: [],
+      member_ids: Array.isArray(ch.members)
+        ? ch.members.map((m: any) => idOf(m.userId || m.user_id || m.id)).filter((id: number) => id > 0)
+        : [],
+      members: Array.isArray(ch.members) ? ch.members : undefined,
+      started_at: Number(ch.startedAt || ch.started_at) || null,
       category_id: ch.categoryId ? idOf(ch.categoryId) : null,
       is_default: ch.slug === 'voice',
       site_id: String(ch.id || ''),
@@ -562,7 +717,7 @@ function bytesToB64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-async function sendMessage(convId: string, body: string, channelId: string | null, replyNum: unknown, attUrl: unknown): Promise<void> {
+async function sendMessage(convId: string, body: string, channelId: string | null, replyNum: unknown, attUrl: unknown): Promise<any> {
   const payload: Record<string, unknown> = { body: body || '' };
   // Локальный «общий» не шлём на сервер: старые сообщения группы лежат с channel_id = null.
   if (channelId && !isLocalChannel(channelId)) payload.channelId = channelId;
@@ -576,7 +731,18 @@ async function sendMessage(convId: string, body: string, channelId: string | nul
     if (!payload.body) payload.body = file.name;
   }
   const res = await req(`/conversations/${encodeURIComponent(convId)}/messages`, { method: 'POST', body: payload });
-  dataOf(res);
+  return dataOf(res);
+}
+
+/** Ответ POST уже содержит сообщение: подменяем временную строку, не дожидаясь SSE. */
+async function applySentEcho(convId: string, data: any): Promise<void> {
+  const message = data?.message || (data?.id && data.senderId && (data.body != null || data.attachment) ? data : null);
+  if (!message?.id || !message.senderId) return;
+  try {
+    await onLive('message', { conversationId: convId, message, conversation: convById.get(convId) });
+  } catch {
+    /* эхо ещё придёт по SSE */
+  }
 }
 
 async function onCloudWsSend(p: Record<string, unknown>): Promise<unknown> {
@@ -591,14 +757,16 @@ async function onCloudWsSend(p: Record<string, unknown>): Promise<unknown> {
       convId = c.id;
     }
     if (!convId) throw new Error('Нет диалога');
-    await sendMessage(convId, String(p.text || ''), null, p.reply_to_id, p.attachment_url);
+    const data = await sendMessage(convId, String(p.text || ''), null, p.reply_to_id, p.attachment_url);
+    await applySentEcho(convId, data);
     return { ok: true };
   }
   if (type === 'room_message') {
     const convId = strOf(p.room_id);
     const channelId = strOf(p.channel_id);
     if (!convId) throw new Error('Нет сервера');
-    await sendMessage(convId, String(p.text || ''), channelId || null, p.reply_to_id, p.attachment_url);
+    const data = await sendMessage(convId, String(p.text || ''), channelId || null, p.reply_to_id, p.attachment_url);
+    await applySentEcho(convId, data);
     return { ok: true };
   }
   if (type === 'chat_message_delete' || type === 'room_message_delete') {
@@ -684,19 +852,26 @@ async function onCloudWsSend(p: Record<string, unknown>): Promise<unknown> {
         convId = c.id;
       }
     }
-    if (!convId || !to) return { ok: false, error: 'Нет адресата звонка' };
+    if (!convId || !to) {
+      console.info('[voice] tx', type, 'sdp', Boolean(p.sdp), 'cand', Boolean(p.candidate), 'no-target');
+      return { ok: false, error: 'Нет адресата звонка' };
+    }
+    // Тело как у Electron: те же поля, пустые sdp и channelId — null, не пропуск.
+    const body: Record<string, unknown> = {
+      type,
+      toUserId: to,
+      channelId: channelId || null,
+      sdp: p.sdp || null,
+      candidate: p.candidate || null,
+    };
     const res = await req(`/conversations/${encodeURIComponent(convId)}/signals`, {
       method: 'POST',
-      body: {
-        type,
-        toUserId: to,
-        channelId,
-        sdp: p.sdp || null,
-        candidate: p.candidate || null,
-      },
+      body,
     });
-    dataOf(res);
-    return { ok: true };
+    const code = res?.ok === false ? String(res.status || res.code || 'fail') : 'ok';
+    console.info('[voice] tx', type, 'sdp', Boolean(body.sdp), 'cand', Boolean(body.candidate), code);
+    const sent = dataOf(res);
+    return { ok: true, startedAt: Number(sent?.startedAt) || null };
   }
   if (type === 'chat_message_pin' || type === 'room_message_pin') {
     const meta = msgMeta.get(Number(p.message_id));
@@ -799,7 +974,22 @@ function buildApi(): ChatsApi {
       return toDetail(c, channels);
     },
     cloudRoomMembersV2: async (roomId: number) => {
-      const c = await convOf(strOf(roomId));
+      const id = strOf(roomId);
+      let c = await convOf(id);
+      const members = c.members || [];
+      // Список диалогов часто приходит без lastSeen. Тогда берём карточку беседы, иначе все выглядят оффлайн.
+      if (members.length && members.every((m: any) => !seenMs(m.lastSeenAt) && !seenAt.get(idOf(m.id)))) {
+        try {
+          const res = await req(`/conversations/${encodeURIComponent(id)}`);
+          const fresh = dataOf(res).conversation;
+          if (fresh?.members) {
+            indexConv(fresh);
+            c = fresh;
+          }
+        } catch {
+          /* остаётся уже известный снимок и живые события presence */
+        }
+      }
       return (c.members || []).map(toMember);
     },
     cloudDmHistory: async (peerId: number, limit?: number, before?: number) => {
@@ -861,8 +1051,32 @@ function buildApi(): ChatsApi {
         method: 'POST',
         body: {},
       });
-      dataOf(res);
-      return { can_speak: true };
+      const data = dataOf(res);
+      const raw = Array.isArray(data?.members)
+        ? data.members
+        : Array.isArray(data?.voice?.members)
+          ? data.voice.members
+          : [];
+      const members = raw
+        .map((m: any) => {
+          const rawId = m?.userId || m?.user_id || m?.id;
+          const id = idOf(rawId);
+          if (!id) return null;
+          if (m.username) rememberUser({ id: String(rawId), username: m.username, skinUrl: m.skinUrl || m.avatarUrl || null });
+          return {
+            id,
+            username: String(m.username || ''),
+            self_muted: Boolean(m.muted ?? m.self_muted),
+            self_deafened: Boolean(m.deafened ?? m.self_deafened),
+            server_muted: Boolean(m.serverMuted ?? m.server_muted),
+          };
+        })
+        .filter(Boolean);
+      return {
+        can_speak: data?.canSpeak !== false && data?.can_speak !== false,
+        members,
+        started_at: Number(data?.startedAt || data?.started_at) || null,
+      };
     },
     cloudLeaveVoiceChannel: async (channelId: number) => {
       const ch = strOf(channelId);
@@ -877,7 +1091,7 @@ function buildApi(): ChatsApi {
     cloudWsSend: (p) => onCloudWsSend(p),
     onCloudWsMessage: () => undefined,
     cloudCreateRoom: async (name: string, _members?: string[], desc?: string) => {
-      const res = await req('/conversations/group', { method: 'POST', body: { title: name } });
+      const res = await req('/conversations/group', { method: 'POST', body: { title: name, kind: 'server' } });
       const c = dataOf(res).conversation;
       indexConv(c);
       if (desc) {
@@ -1006,6 +1220,17 @@ function buildApi(): ChatsApi {
       });
       return dataOf(res);
     },
+    cloudUploadChannelBanner: async (roomId: number, channelId: number, bytes: Uint8Array, name: string) => {
+      const mime = name.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+      const res = await req(
+        `/conversations/${encodeURIComponent(strOf(roomId))}/channels/${encodeURIComponent(strOf(channelId))}`,
+        {
+          method: 'PATCH',
+          body: { bannerDataUrl: `data:${mime};base64,${bytesToB64(bytes)}` },
+        },
+      );
+      return dataOf(res);
+    },
     cloudUploadDmFile: async (bytes: Uint8Array, name: string, mime?: string) => stashFile(bytes, name, mime),
     cloudUploadRoomFile: async (_roomId: number, bytes: Uint8Array, name: string, mime?: string) => stashFile(bytes, name, mime),
     cloudCreateInvite: async (roomId: number, body?: { max_uses?: number; expires_at?: string | null }) => {
@@ -1037,6 +1262,12 @@ function buildApi(): ChatsApi {
     },
     cloudJoinInvite: async (code: string) => {
       const res = await req(`/invites/${encodeURIComponent(code)}/join`, { method: 'POST', body: {} });
+      const c = dataOf(res).conversation;
+      indexConv(c);
+      return { room_id: idOf(c.id) };
+    },
+    cloudJoinPublic: async (serverId: string) => {
+      const res = await req(`/conversations/${encodeURIComponent(serverId)}/join`, { method: 'POST', body: {} });
       const c = dataOf(res).conversation;
       indexConv(c);
       return { room_id: idOf(c.id) };
@@ -1080,6 +1311,21 @@ function buildApi(): ChatsApi {
       );
       return dataOf(res);
     },
+    cloudGroupCreate: async (ids: number[], title?: string) => {
+      const memberIds = ids.map((id) => strOf(id)).filter(Boolean);
+      if (!memberIds.length) throw new Error('Выберите хотя бы одного друга');
+      const names = ids.map((id) => S.users.get(id)?.username || '').filter(Boolean);
+      // Сервер не создаёт группу без названия: собираем его из имён выбранных друзей.
+      const name = String(title || '').trim().slice(0, 64) || names.join(', ').slice(0, 64) || 'Группа';
+      const res = await req('/conversations/group', {
+        method: 'POST',
+        body: { title: name, memberIds, kind: 'group' },
+      });
+      const c = dataOf(res).conversation;
+      indexConv(c);
+      const id = idOf(c.id);
+      return { id, room: { id } };
+    },
     cloudGroupAdd: async (roomId: number, ids: number[]) => {
       const res = await req(`/conversations/${encodeURIComponent(strOf(roomId))}/members`, {
         method: 'POST',
@@ -1098,6 +1344,13 @@ function buildApi(): ChatsApi {
       const res = await req(`/conversations/${encodeURIComponent(strOf(roomId))}`, {
         method: 'PATCH',
         body: { title: name },
+      });
+      return dataOf(res);
+    },
+    cloudGroupTransfer: async (roomId: number, uid: number) => {
+      const res = await req(`/conversations/${encodeURIComponent(strOf(roomId))}/transfer`, {
+        method: 'POST',
+        body: { userId: strOf(uid) },
       });
       return dataOf(res);
     },
@@ -1124,6 +1377,10 @@ function buildApi(): ChatsApi {
       const res = await req(`/conversations/${encodeURIComponent(convId)}/messages/search`, { query: { q: query } });
       const msgs = (dataOf(res).messages || []).map((m: any) => toMessage(m, convId, null));
       return { messages: msgs };
+    },
+    cloudSetPresence: async (status: string) => {
+      const res = await req('/presence', { method: 'POST', body: { status } });
+      return res;
     },
     cloudChannelSearch: async (roomId: number, channelId: number, query: string) => {
       const convId = strOf(roomId);
@@ -1496,13 +1753,21 @@ async function onLive(eventName: string, data: any): Promise<void> {
   }
   if (eventName === 'presence' && data.userId) {
     const uid = idOf(data.userId);
-    const live = userLive({ id: data.userId, provider: data.provider, lastSeenAt: data.lastSeenAt, presenceStatus: data.presenceStatus });
-    if (live) S.online.add(uid);
-    else S.online.delete(uid);
-    invalidate('sidebar', 'aside', 'rail');
+    rememberUser({
+      id: data.userId,
+      username: data.username || nameOf(String(data.userId)),
+      provider: data.provider,
+      lastSeenAt: data.lastSeenAt,
+      presenceStatus: data.presenceStatus,
+    });
+    patchCachedPresence(String(data.userId), data);
+    applyLive(uid);
+    if (String(data.userId) === meId && data.presenceStatus) controller?.setPresenceStatus(String(data.presenceStatus));
+    notePresenceUi(uid);
     return;
   }
   if (eventName === 'signal') {
+    console.info('[voice] rx', String(data.type || ''), 'sdp', Boolean(data.sdp), 'cand', Boolean(data.candidate));
     await onWs({
       type: data.type,
       from_id: idOf(data.fromUserId),
@@ -1512,6 +1777,9 @@ async function onLive(eventName: string, data: any): Promise<void> {
       room_id: data.conversationId ? idOf(data.conversationId) : 0,
       sdp: data.sdp,
       candidate: data.candidate,
+      username: data.username || data.callerName || data.fromUsername || '',
+      caller_name: data.callerName || data.caller_name || data.fromUsername || '',
+      startedAt: Number(data.startedAt) || null,
     });
     return;
   }
@@ -1524,13 +1792,21 @@ async function onLive(eventName: string, data: any): Promise<void> {
       user_id: idOf(data.userId),
       muted: Boolean(data.muted),
       deafened: Boolean(data.deafened),
-      members: members.map((m: any) => ({
-        user_id: idOf(m.userId),
-        id: idOf(m.userId),
-        self_muted: Boolean(m.muted),
-        self_deafened: Boolean(m.deafened),
-        server_muted: Boolean(m.serverMuted),
-      })),
+      startedAt: Number(data.startedAt) || null,
+      members: members.map((m: any) => {
+        const rawId = m.userId || m.user_id || m.id;
+        const uid = idOf(rawId);
+        if (uid && m.username) {
+          rememberUser({ id: String(rawId), username: m.username, skinUrl: m.skinUrl || m.avatarUrl || null });
+        }
+        return {
+          user_id: uid,
+          id: uid,
+          self_muted: Boolean(m.muted ?? m.self_muted),
+          self_deafened: Boolean(m.deafened ?? m.self_deafened),
+          server_muted: Boolean(m.serverMuted ?? m.server_muted),
+        };
+      }),
     };
     const action = String(data.action || '');
     if (action === 'leave') await onWs({ type: 'vc_left', ...base });
@@ -1538,13 +1814,30 @@ async function onLive(eventName: string, data: any): Promise<void> {
     else await onWs({ type: 'vc_joined', ...base });
     return;
   }
+  if (eventName === 'social') {
+    await loadSocial();
+    return;
+  }
   if (eventName === 'channels' || eventName === 'conversation' || eventName === 'conversation_updated' || eventName === 'member_changed') {
     const convId = String(data.conversationId || '');
+    if (data.deleted && convId) {
+      const gone = idOf(convId);
+      S.rooms = S.rooms.filter((r) => r.id !== gone);
+      S.details.delete(gone);
+      S.members.delete(gone);
+      const open = S.view;
+      if ((open.kind === 'group' || open.kind === 'server') && open.roomId === gone) openFriends();
+      invalidate('rail', 'sidebar', 'main', 'aside', 'badge');
+      return;
+    }
     await loadLists();
     if (convId) {
       await loadDetail(idOf(convId)).catch(() => undefined);
       await loadMembers(idOf(convId)).catch(() => undefined);
     }
+    // Беседа могла прийти как сервер и после списка оказаться группой.
+    const open = S.view;
+    if (open.kind === 'server' && roomById(open.roomId)?.kind === 'group') void openGroup(open.roomId);
     invalidate('rail', 'sidebar', 'main', 'aside');
   }
 }
@@ -1569,10 +1862,12 @@ export function syncChatsScreen(session: ChatsScreenSession | null): void {
   openProfile = session.openProfile;
   if (session.openExternal) openExternal = session.openExternal;
   rememberUser(session.me);
+  startPresenceSweep();
   if (!controller) controller = initChats(buildApi());
   S.me.username = session.me.username || '';
   S.me.key = session.me.id;
   S.me.avatar = faceOf(session.me);
+  if (session.me.presenceStatus) controller.setPresenceStatus(session.me.presenceStatus);
   const id = idOf(session.me.id);
   const first = S.me.id == null || !S.booted;
   controller.setUserId(id);

@@ -1,9 +1,10 @@
-// Домашние экраны: «Друзья» (вкладки, добавление, заявки, активность) и «Приглашения» на серверы.
+// Домашние экраны: «Друзья» строками со статусом, колонка активных контактов и «Приглашения» на серверы.
 import { IC, assetMask } from '../icons';
 import { S, gameIcon, isOnline, myGame, roomById, userOf } from '../store';
 import { openFriendWorlds, playersAt, type LiveWorld } from '../worlds';
-import { avatarHtml, botBadge, esc, fmtDate, plural } from '../util';
+import { avatarHtml, botBadge, esc, fmtDate, plural, setAvaSrc } from '../util';
 import { statusLine, userAvatar } from './sidebar';
+import { guildTagChipHtml } from '../social';
 import { lanHostView, type LanHostView } from '../../messenger/ui';
 import type { FriendUser, FriendsTab } from '../types';
 
@@ -13,10 +14,10 @@ export function renderFriendsHead(tab: FriendsTab): string {
   const inc = S.friends.incoming.length;
   const tabs: Array<[FriendsTab, string, number]> = [
     ['online', 'В сети', 0],
-    ['all', 'Все друзья', 0],
-    ['pending', 'Заявки в друзья', inc],
+    ['all', 'Все', 0],
+    ['pending', 'Ожидание', inc],
   ];
-  if (S.friends.blocked.length) tabs.push(['blocked', 'Заблокированные', 0]);
+  // Вкладка блокировок остаётся в логике, в шапке её не рисуем: на узкой карточке она обрезается.
   return `<div class="cv2-head__title">
       <span class="cv2-head__ico">${IC.friends(18)}</span>
       <span class="cv2-head__name">Друзья</span>
@@ -34,7 +35,7 @@ export function renderFriendsHead(tab: FriendsTab): string {
     </div>
     <div class="cv2-head__tools">
       <button type="button" class="cv2-ibtn" data-act="create-group" data-tip="Новая группа в ЛС" data-tip-side="bottom">${IC.newDm(16)}</button>
-      <button type="button" class="cv2-ibtn ${tab === 'add' ? 'is-on' : ''}" data-act="friends-tab" data-tab="add" data-tip="Добавить друга" data-tip-side="bottom">${IC.addFriend(16)}</button>
+      <button type="button" class="cv2-btn is-primary is-sm cv2-addfriend-btn ${tab === 'add' ? 'is-on' : ''}" data-act="friends-tab" data-tab="add"><span>Добавить в друзья</span></button>
     </div>`;
 }
 
@@ -42,7 +43,9 @@ export function renderFriendsHead(tab: FriendsTab): string {
 
 function friendRow(f: FriendUser, mode: 'friend' | 'incoming' | 'outgoing' | 'blocked'): string {
   const u = userOf(f.id);
-  let sub = statusLine(f.id);
+  const game = myGame(f.id);
+  // В текущем Discord под ником друга сначала игра, а не общая строка «В сети».
+  let sub = mode === 'friend' && isOnline(f.id) && game ? game : statusLine(f.id);
   let actions = '';
   if (mode === 'friend') {
     actions = `<button type="button" class="cv2-rbtn" data-act="open-dm" data-peer="${f.id}" data-tip="Написать">${IC.chat(16)}</button>
@@ -59,9 +62,9 @@ function friendRow(f: FriendUser, mode: 'friend' | 'incoming' | 'outgoing' | 'bl
     actions = `<button type="button" class="cv2-btn is-ghost is-sm" data-act="friend-unblock" data-uid="${f.id}">Разблокировать</button>`;
   }
   return `<div class="cv2-frow" data-act="${mode === 'friend' ? 'open-dm' : 'user'}" data-peer="${f.id}" data-uid="${f.id}" data-ctx="friend">
-    ${userAvatar(f.id, 32, 'var(--cv2-bg-main)')}
+    ${userAvatar(f.id, 36, 'var(--cv2-bg-main)')}
     <span class="cv2-frow__text">
-      <span class="cv2-frow__name">${esc(u.username)}${u.bot ? botBadge() : ''}</span>
+      <span class="cv2-frow__name"><span class="cv2-frow__nick">${esc(u.username)}</span>${u.bot ? botBadge() : ''}${guildTagChipHtml(f.id)}</span>
       <span class="cv2-frow__sub">${esc(sub)}</span>
     </span>
     <span class="cv2-frow__actions">${actions}</span>
@@ -75,16 +78,17 @@ function filterQ(list: FriendUser[]): FriendUser[] {
 
 function emptyState(title: string, text: string): string {
   return `<div class="cv2-empty">
-    <div class="cv2-empty__art">${IC.friends(44)}</div>
+    <div class="cv2-empty__art">${IC.friends(28)}</div>
     <div class="cv2-empty__title">${esc(title)}</div>
     <div class="cv2-empty__text">${esc(text)}</div>
   </div>`;
 }
 
 function searchBox(): string {
+  // Разметка как у поиска каталога модов: лупа 16px и поле без своей рамки.
   return `<label class="cv2-search">
-    ${IC.search(18)}
-    <input type="search" data-input="friends-q" placeholder="Поиск друзей" value="${esc(S.ui.friendsQuery)}" autocomplete="off">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M11 11L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+    <input type="text" data-input="friends-q" placeholder="Поиск" value="${esc(S.ui.friendsQuery)}" autocomplete="off">
   </label>`;
 }
 
@@ -138,10 +142,74 @@ export function renderFriendsBody(tab: FriendsTab): string {
           : emptyState('Пока без друзей', 'Добавьте друга по имени пользователя — кнопка справа сверху.')
     }`;
   }
+  // Шапка друзей живёт в основной колонке, чтобы «Активные контакты» были отдельной карточкой на всю высоту.
   return `<div class="cv2-friends">
-    <section class="cv2-friends__main">${main}</section>
+    <section class="cv2-friends__main">
+      <div class="cv2-friends__head">${renderFriendsHead(tab)}</div>
+      ${main}
+    </section>
     <aside class="cv2-activity">${renderActivity()}</aside>
   </div>`;
+}
+
+/** Тот же состав друзей оставляем живыми строками: статус и лицо правятся на месте. */
+export function syncFriendsBody(root: HTMLElement, tab: FriendsTab): boolean {
+  const live = root.querySelector<HTMLElement>('.cv2-friends');
+  if (!live) return false;
+  const box = document.createElement('div');
+  box.innerHTML = renderFriendsBody(tab);
+  const next = box.firstElementChild as HTMLElement | null;
+  if (!next) return false;
+  const liveMain = live.querySelector<HTMLElement>('.cv2-friends__main');
+  const nextMain = next.querySelector<HTMLElement>('.cv2-friends__main');
+  const liveHead = live.querySelector<HTMLElement>('.cv2-friends__head');
+  const nextHead = next.querySelector<HTMLElement>('.cv2-friends__head');
+  if (!liveMain || !nextMain || !liveHead || !nextHead) return false;
+  const liveRows = [...liveMain.querySelectorAll<HTMLElement>('.cv2-frow')];
+  const nextRows = [...nextMain.querySelectorAll<HTMLElement>('.cv2-frow')];
+  const liveIds = liveRows.map((row) => row.dataset.uid || '').join(',');
+  const nextIds = nextRows.map((row) => row.dataset.uid || '').join(',');
+  const liveSet = liveRows.map((row) => row.dataset.uid || '').sort().join(',');
+  const nextSet = nextRows.map((row) => row.dataset.uid || '').sort().join(',');
+  if (liveSet !== nextSet) return false;
+  if (Boolean(liveMain.querySelector('.cv2-search')) !== Boolean(nextMain.querySelector('.cv2-search'))) return false;
+  if (Boolean(liveMain.querySelector('.cv2-addfriend')) !== Boolean(nextMain.querySelector('.cv2-addfriend'))) return false;
+  if (Boolean(liveMain.querySelector('.cv2-empty')) !== Boolean(nextMain.querySelector('.cv2-empty'))) return false;
+  if (liveHead.innerHTML !== nextHead.innerHTML) liveHead.innerHTML = nextHead.innerHTML;
+  const liveLabel = liveMain.querySelector('.cv2-list-label');
+  const nextLabel = nextMain.querySelector('.cv2-list-label');
+  if (liveLabel && nextLabel && liveLabel.textContent !== nextLabel.textContent) liveLabel.textContent = nextLabel.textContent;
+  const byId = new Map(liveRows.map((row) => [row.dataset.uid || '', row]));
+  const list = liveRows[0]?.parentElement;
+  if (list && liveIds !== nextIds) {
+    for (const id of nextIds.split(',')) {
+      const row = byId.get(id);
+      if (row) list.appendChild(row);
+    }
+  }
+  for (const nrow of nextRows) {
+    const row = byId.get(nrow.dataset.uid || '');
+    if (!row) return false;
+    const liveAva = row.querySelector('.cv2-ava');
+    const nextImg = nrow.querySelector<HTMLImageElement>('.cv2-ava > img');
+    if (liveAva) setAvaSrc(liveAva, nextImg?.dataset.cv2Src || nextImg?.getAttribute('data-cv2-src'));
+    const liveDot = row.querySelector('.cv2-ava__dot');
+    const nextDot = nrow.querySelector('.cv2-ava__dot');
+    if (liveDot && nextDot) liveDot.className = nextDot.className;
+    const liveName = row.querySelector('.cv2-frow__name');
+    const nextName = nrow.querySelector('.cv2-frow__name');
+    if (liveName && nextName && liveName.innerHTML !== nextName.innerHTML) liveName.innerHTML = nextName.innerHTML;
+    const liveSub = row.querySelector('.cv2-frow__sub');
+    const nextSub = nrow.querySelector('.cv2-frow__sub');
+    if (liveSub && nextSub && liveSub.textContent !== nextSub.textContent) liveSub.textContent = nextSub.textContent;
+  }
+  const liveAct = live.querySelector<HTMLElement>('.cv2-activity');
+  const nextAct = next.querySelector<HTMLElement>('.cv2-activity');
+  if (liveAct && nextAct && liveAct.innerHTML !== nextAct.innerHTML) {
+    // Карточки активности меняются редко: лица друзей к этому моменту уже стоят в строках.
+    liveAct.innerHTML = nextAct.innerHTML;
+  }
+  return true;
 }
 
 // ===== Активность друзей =====
@@ -165,7 +233,7 @@ export function renderActivity(): string {
       <span class="cv2-acard__stack">${shown
         .map((id) => {
           const u = userOf(id);
-          return avatarHtml(u.username, u.avatar_url, u.avatar_color, { size: 32 });
+          return avatarHtml(u.username, u.avatar_url, u.avatar_color, { size: 32, uid: id });
         })
         .join('')}</span>
       <span class="cv2-acard__text"><span class="cv2-acard__name">${esc(title)}</span><span class="cv2-acard__sub">В голосовом канале</span></span>
@@ -181,7 +249,7 @@ export function renderActivity(): string {
       <span class="cv2-acard__stack">${shown
         .map((p) => {
           const u = userOf(p.userId);
-          return avatarHtml(u.username || p.username, u.avatar_url, u.avatar_color, { size: 32 });
+          return avatarHtml(u.username || p.username, u.avatar_url, u.avatar_color, { size: 32, uid: p.userId });
         })
         .join('')}</span>
       <span class="cv2-acard__text"><span class="cv2-acard__name">${esc(world.serverName || 'Мир по сети')}</span><span class="cv2-acard__sub">${esc(who)}</span></span>
@@ -199,7 +267,7 @@ export function renderActivity(): string {
       <span class="cv2-acard__tile">${icon ? `<img src="${esc(icon)}" alt="" onerror="this.remove()">` : IC.gamepad(18)}</span>
     </div>`);
   }
-  return `<div class="cv2-activity__title">Активность друзей</div>
+  return `<div class="cv2-activity__title">Активные контакты</div>
     ${
       cards.length
         ? `<div class="cv2-activity__list">${cards.join('')}</div>`
@@ -229,10 +297,12 @@ function worldCardHtml(world: LiveWorld, mine = false): string {
   const players = playersAt(world.serverHost);
   const u = userOf(world.userId);
   const who = players.length ? players.map((p) => p.username).join(', ') : world.username;
-  const desc = [world.build, world.version].filter(Boolean).join(' · ');
+  const desc = mine
+    ? ['Мир открыт по сети', world.build, world.version].filter(Boolean).join(' · ')
+    : [world.build, world.version].filter(Boolean).join(' · ');
   const count = String(players.length || 1);
   return `<article class="cv2-scard" data-addr="${esc(world.serverHost)}" data-tone="off">
-    <div class="cv2-scard__ico">${avatarHtml(u.username || world.username, u.avatar_url, u.avatar_color, { size: 42 })}</div>
+    <div class="cv2-scard__ico">${avatarHtml(u.username || world.username, u.avatar_url, u.avatar_color, { size: 42, uid: world.userId })}</div>
     <div class="cv2-scard__main">
       <div class="cv2-scard__name">${esc(world.serverName || 'Мир по сети')}</div>
       <div class="cv2-scard__desc">${esc(desc || (mine ? 'Ваш мир' : world.username))}</div>
@@ -265,6 +335,7 @@ function myWorldCard(hostView: LanHostView): string {
       build: hostView.build,
       version: [hostView.version, hostView.loader].filter(Boolean).join(' · '),
       sessionId: '',
+      shareId: '',
     };
     return `<div class="cv2-scard-wrap">
       ${worldCardHtml(world, true)}
@@ -274,21 +345,28 @@ function myWorldCard(hostView: LanHostView): string {
       </div>
     </div>`;
   }
-  const hint = !hostView.gameOn
-    ? 'Запустите сборку, в мире нажмите «Открыть для сети» — и мир появится здесь.'
-    : !hostView.lanReady
-      ? 'Игра запущена. В меню мира выберите «Открыть для сети», затем нажмите кнопку ниже.'
-      : 'Мир в игре уже открыт для сети. Нажмите кнопку — друзья увидят карточку на этом экране, без сообщений в чат.';
+  const hint = myWorldHint(hostView);
+  const canOpen = hostView.gameOn && !hostView.relayBusy;
   return `<article class="cv2-scard is-mine">
-    <div class="cv2-scard__ico">${avatarHtml(S.me.username || 'Вы', S.me.avatar, S.me.color, { size: 42 })}</div>
+    <div class="cv2-scard__ico">${avatarHtml(S.me.username || 'Вы', S.me.avatar, S.me.color, { size: 42, uid: S.me.id ?? undefined })}</div>
     <div class="cv2-scard__main">
       <div class="cv2-scard__name">Мой мир</div>
       <div class="cv2-scard__desc">${esc(hint)}</div>
     </div>
     <div class="cv2-scard__acts">
-      <button type="button" class="cv2-btn is-primary is-sm" data-act="world-open" ${hostView.gameOn ? '' : 'disabled'}>Открыть по сети</button>
+      <button type="button" class="cv2-btn is-primary is-sm" data-act="world-open" ${canOpen ? '' : 'disabled'}>Открыть по сети</button>
     </div>
   </article>`;
+}
+
+/** Подсказка «Открыть для сети» живёт только пока порта в логе нет. Успешный туннель здесь не рисуем. */
+function myWorldHint(hostView: LanHostView): string {
+  if (hostView.relayError) return hostView.relayError;
+  const port = hostView.port;
+  if (hostView.relayBusy) return port ? `порт ${port}, реле поднимается` : 'Реле поднимается';
+  if (port) return `Порт ${port}`;
+  if (!hostView.gameOn) return 'Запустите сборку, в мире нажмите «Открыть для сети» — и мир появится здесь.';
+  return 'Игра запущена. В меню мира выберите «Открыть для сети», затем нажмите кнопку ниже.';
 }
 
 export function renderWorldsHead(): string {
@@ -346,7 +424,7 @@ export function probeWorldPings(): void {
     void api.serverStatus!(addr).then((st) => {
       const online = Boolean(st?.online);
       const latency = Number(st?.latency);
-      const tone = !online ? 'off' : !Number.isFinite(latency) || latency <= 80 ? 'good' : latency <= 140 ? 'mid' : latency <= 220 ? 'slow' : 'bad';
+      const tone = !online ? 'off' : !Number.isFinite(latency) || latency <= 0 ? 'wait' : latency <= 80 ? 'good' : latency <= 140 ? 'mid' : latency <= 220 ? 'slow' : 'bad';
       const motd = Array.isArray(st?.motd?.clean) ? st.motd.clean.join(' ').replace(/\s+/g, ' ').trim().slice(0, 140) : '';
       const row = {
         at: Date.now(),
